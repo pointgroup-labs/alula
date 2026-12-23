@@ -316,7 +316,7 @@ including the admin.
 
 | Parameter                | Meaning                                               | Bounds                         |
 |--------------------------|-------------------------------------------------------|--------------------------------|
-| `oracle`                 | SEP-40 price feed address                             | any                            |
+| `oracle`                 | SEP-40 price feed address                             | `decimals()` ≤ 38 (§10)        |
 | `insurance_fund`         | Insurance fund contract address                       | any                            |
 | `name`                   | Market name                                           | any                            |
 | `insolvency_ltv_bps`     | LTV above which a liquidation is treated as insolvent | `9500..=10000`, default `9850` |
@@ -438,6 +438,11 @@ even in the same ledger. With debt open, `deposit` and `add_collateral` need a
 readable price for the pool's asset, since liquidation prices every position of
 the obligation. Dust deposited before a feed fails is not covered: liquidation
 waits for that price too.
+
+The constructor refuses a feed that reports more than 38 decimals
+(`OracleUnusableAtConstruction`) but accepts one that doesn't answer yet. Each
+minimum collateral check reads the decimals again and returns
+`OracleDecimalsUnsupported` above 38.
 
 If the market points at the Aggregated Oracle, that contract takes a median
 across several SEP-40 feeds and adds a deviation check on top. It stamps the

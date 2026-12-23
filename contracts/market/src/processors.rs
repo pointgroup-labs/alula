@@ -237,6 +237,9 @@ pub fn process_initialize_pool(
     let name = token_client.name();
     let token_symbol = token_client.symbol();
     let token_decimals = token_client.decimals();
+    if token_decimals > MAX_TOKEN_DECIMALS {
+        return Err(MCError::TokenDecimalsUnsupported);
+    }
 
     events::initialize_pool(e, token_address, &pool_address, &token_symbol);
 

@@ -243,6 +243,9 @@ releases.
 | 500 | `OracleDoesNotKnowAssetPrice` | No price for asset. |
 | 501 | `OracleStalePrice` | Price older than the max allowed age. |
 | 502 | `NonPositiveOraclePrice` | Oracle returned ≤ 0. |
+| 503 | `OracleUnusableAtConstruction` | Constructor: the oracle reports more than 38 decimals. |
+| 504 | `OracleDecimalsUnsupported` | Minimum collateral check: the oracle reports more than 38 decimals. |
+| 505 | `TokenDecimalsUnsupported` | `apply_pool_set` for a new pool: the token reports more than 38 decimals. |
 | 600 | `InvalidLiquidationInputs` | Malformed liquidation request. |
 | 601 | `ObligationIsHealthy` | Position not liquidatable. |
 | 602 | `ObligationContainsOpenCoverBadDebtRequests` | Pending bad-debt requests block the action. |
