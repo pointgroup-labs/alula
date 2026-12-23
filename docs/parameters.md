@@ -152,7 +152,7 @@ decide whether lenders get repaid.
 | `liquidation_close_factor_bps`  | Max share of a debt closable in one liquidation   | `5000` (50%)   | `0..=10000`                |
 | `max_liquidation_incentive_bps` | Max discount handed to the liquidator             | `1000` (10%)   | `50..=10000`               |
 | `utilization_ratio_limit_bps`   | Utilization ceiling reachable by borrowing        | `9000` (90%)   | `0..=10000`                |
-| `supply_limit`                  | Cap on lendable supply; `0` = unlimited           | `0`            | `≥ 0`                      |
+| `supply_limit`                  | Cap on supply plus collateral; `0` = unlimited    | `0`            | `≥ 0`                      |
 
 The gap between `open_ltv` and `close_ltv` is the borrower's cushion before
 liquidation. A wider gap makes it less likely that a price move turns into bad
@@ -174,9 +174,14 @@ whole collateral position, or leave both worth at least
 past it through accrued interest or withdrawals, and once it does, the scarcity
 rules in §5 apply.
 
-`supply_limit` is measured against available plus borrowed, so accrued interest
-slowly eats into the room for new deposits. Collateral isn't counted. With
-7-decimal precision, a 10M-token cap is `100_000_000_000_000`.
+`supply_limit` caps the lenders' supply (available plus borrowed, less the
+take-rate fees owed) plus collateral. Both `deposit` and `add_collateral` check
+it against the full amount, before operation fees; `add_collateral` reads the
+supply as of the pool's last accrual. Accrued interest grows the supply without
+a deposit, so it slowly eats into the room and can carry the pool past the cap;
+new deposits and collateral are then refused (`PoolSupplyLimitExceeded`) until
+the pool is back under it. With 7-decimal precision, a 10M-token cap is
+`100_000_000_000_000`.
 
 ---
 

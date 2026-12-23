@@ -561,6 +561,25 @@ impl Pool {
         Ok(())
     }
 
+    // Collateral sits outside `total_supply`, so the limit adds it back. Comparing against the room left
+    // keeps an oversized `amount` at `PoolSupplyLimitExceeded` instead of an overflow.
+    pub fn require_within_supply_limit(&self, amount: i128) -> Result<(), MCError> {
+        let supply_limit = self.config.health_config.supply_limit;
+        if supply_limit == 0 {
+            return Ok(());
+        }
+        let room = self
+            .total_supply()?
+            .checked_add(self.total_collateral)
+            .and_then(|held| supply_limit.checked_sub(held))
+            .map_over_or_underflow()?;
+        if amount > room {
+            return Err(MCError::PoolSupplyLimitExceeded);
+        }
+
+        Ok(())
+    }
+
     pub fn require_borrow_preserves_ur_cap(
         &self,
         e: &Env,
@@ -1011,8 +1030,8 @@ impl PoolConfig {
 #[contracttype]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct PoolHealthConfig {
-    // The maximum amount of supplied tokens that can be supplied in the pool(i.e., `available` +
-    // `total_borrowed`). 0 denotes unlimited supply
+    // The maximum amount of supplied tokens that can be supplied in the pool(i.e., `total_supply` +
+    // `total_collateral`). 0 denotes unlimited supply
     pub supply_limit: i128,
     // The maximum utilization ratio that is allowed to be reached via borrowing
     pub utilization_ratio_limit_bps: i128,

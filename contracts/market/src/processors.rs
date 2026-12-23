@@ -293,16 +293,7 @@ pub fn process_deposit<'a>(
     pool.require_deposit_enabled()?;
     pool.require_bad_debt_unlocked(e)?;
     pool.accrue_interest(e)?;
-
-    let supply_limit = pool.config.health_config.supply_limit;
-    if supply_limit != 0 {
-        // 0 indicates unlimited supply
-        let new_supply = pool.total_supply()?.checked_add(amount).map_over_or_underflow()?;
-
-        if new_supply > supply_limit {
-            return Err(MCError::PoolSupplyLimitExceeded);
-        }
-    }
+    pool.require_within_supply_limit(amount)?;
 
     let mut obligation = Obligation::try_get(e, obligation_key).unwrap_or(Obligation::new(e));
     obligation.require_no_borrow_position_exists(pool_address)?;
@@ -404,6 +395,7 @@ pub fn process_add_collateral<'a>(
 
     let mut pool = Pool::try_get(e, pool_address)?;
     pool.require_add_collateral_enabled()?;
+    pool.require_within_supply_limit(amount)?;
     obligation.require_priced_if_borrowing(e, prices, &pool)?;
 
     let add_collateral_result = obligation.add_collateral(e, &pool, amount, referrer)?;
