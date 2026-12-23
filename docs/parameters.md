@@ -323,6 +323,7 @@ including the admin.
 |--------------------------|-------------------------------------------------------|--------------------------------|
 | `oracle`                 | SEP-40 price feed address                             | `decimals()` ≤ 38 (§10)        |
 | `insurance_fund`         | Insurance fund contract address                       | any                            |
+| `deployer`               | Co-signs `upgrade`; normally the Market Manager       | —                              |
 | `name`                   | Market name                                           | any                            |
 | `insolvency_ltv_bps`     | LTV above which a liquidation is treated as insolvent | `9500..=10000`, default `9850` |
 | `update_in_queue_period` | Governance timelock for all config changes            | 60 s to 10 years               |
@@ -340,6 +341,15 @@ so the manager's queue / apply (§8) works with the market admin's signature.
 The oracle can't be swapped either. The market rejects a price stamped more
 than 6 minutes ago, but behind the Aggregated Oracle a stalled push feed can
 keep pricing operations for hours (§10).
+
+The `deployer` is written once like the rest of this table, by design: its
+signature on `upgrade` can't move to another key, and changing anything here
+takes a code upgrade (§8). An `upgrade` that fails says why in its simulation:
+`Error(Auth, InvalidAction)` comes with a diagnostic event naming the address
+whose authorization failed, and `Error(Storage, MissingValue)` means no wasm
+with that hash was uploaded. A contract or test calling `try_upgrade` gets
+`Error(Context, InvalidAction)` for both, because the host hides a callee's
+recoverable host errors from its caller.
 
 `update_in_queue_period` is worth a look before you supply. It's the delay on
 every economic change, and it's chosen at deployment. The contract only
