@@ -298,6 +298,49 @@ fn test_constructor_accepts_an_oracle_that_does_not_answer_yet() {
     );
 }
 
+/// A token whose scale overflows `i128::pow(10, decimals)` would trap every valuation of its pool, and a
+/// pool's recorded decimals never change, so the pool is refused at initialization.
+#[contract]
+pub struct ScaledToken;
+
+#[contractimpl]
+impl ScaledToken {
+    pub fn __constructor(e: soroban_sdk::Env, decimals: u32) {
+        e.storage().instance().set(&0u32, &decimals);
+    }
+
+    pub fn decimals(e: soroban_sdk::Env) -> u32 {
+        e.storage().instance().get(&0u32).unwrap()
+    }
+
+    pub fn name(e: soroban_sdk::Env) -> String {
+        String::from_str(&e, "Scaled")
+    }
+
+    pub fn symbol(e: soroban_sdk::Env) -> String {
+        String::from_str(&e, "SCL")
+    }
+}
+
+#[test]
+fn test_a_pool_refuses_a_token_beyond_38_decimals() {
+    let e = get_default_env();
+    let contract_client = setup_market_client(&e, true);
+
+    let over_scaled = e.register(ScaledToken, (39_u32,));
+    let at_ceiling = e.register(ScaledToken, (38_u32,));
+    contract_client.queue_in_pool_set(&over_scaled, &PoolConfig::default());
+    contract_client.queue_in_pool_set(&at_ceiling, &PoolConfig::default());
+    e.ledger().with_mut(|li| li.timestamp += DEFAULT_UPDATE_POOL_CONFIG_IN_QUEUE_SECONDS);
+
+    assert_eq!(
+        contract_client.try_apply_pool_set(&over_scaled),
+        Err(Ok(MCError::TokenDecimalsUnsupported))
+    );
+    contract_client.apply_pool_set(&at_ceiling);
+    assert_eq!(contract_client.get_all_pools(), soroban_sdk::vec![&e, at_ceiling]);
+}
+
 /// **A scarcity cooldown with no scarcity fee is refused as a pair.** The cooldown clock is only
 /// stamped inside `if withdraw_scarcity_fee_bps > 0`, so with a zero maximum it never arms.
 #[test]

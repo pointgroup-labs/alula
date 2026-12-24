@@ -1810,7 +1810,8 @@ pub fn compute_min_collateral_threshold_scaled(e: &Env) -> Result<i128, MCError>
     let min_collat_cents = storage::get_min_collateral_value_cents(e);
 
     let oracle_decimals = oracle::get_oracle_price_decimals(e);
-    let total_scale = i128::pow(10, oracle_decimals);
+    let total_scale =
+        10_i128.checked_pow(oracle_decimals).ok_or(MCError::OracleDecimalsUnsupported)?;
 
     let threshold = min_collat_cents
         .checked_mul(total_scale)

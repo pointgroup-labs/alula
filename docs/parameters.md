@@ -152,7 +152,7 @@ decide whether lenders get repaid.
 | `liquidation_close_factor_bps`  | Max share of a debt closable in one liquidation   | `5000` (50%)   | `0..=10000`                |
 | `max_liquidation_incentive_bps` | Max discount handed to the liquidator             | `1000` (10%)   | `50..=10000`               |
 | `utilization_ratio_limit_bps`   | Utilization ceiling reachable by borrowing        | `9000` (90%)   | `0..=10000`                |
-| `supply_limit`                  | Cap on lendable supply; `0` = unlimited           | `0`            | `≥ 0`                      |
+| `supply_limit`                  | Cap on supply plus collateral; `0` = unlimited    | `0`            | `≥ 0`                      |
 
 The gap between `open_ltv` and `close_ltv` is the borrower's cushion before
 liquidation. A wider gap makes it less likely that a price move turns into bad
@@ -174,9 +174,14 @@ whole collateral position, or leave both worth at least
 past it through accrued interest or withdrawals, and once it does, the scarcity
 rules in §5 apply.
 
-`supply_limit` is measured against available plus borrowed, so accrued interest
-slowly eats into the room for new deposits. Collateral isn't counted. With
-7-decimal precision, a 10M-token cap is `100_000_000_000_000`.
+`supply_limit` caps the lenders' supply (available plus borrowed, less the
+take-rate fees owed) plus collateral. Both `deposit` and `add_collateral` check
+it against the full amount, before operation fees; `add_collateral` reads the
+supply as of the pool's last accrual. Accrued interest grows the supply without
+a deposit, so it slowly eats into the room and can carry the pool past the cap;
+new deposits and collateral are then refused (`PoolSupplyLimitExceeded`) until
+the pool is back under it. With 7-decimal precision, a 10M-token cap is
+`100_000_000_000_000`.
 
 ---
 
@@ -316,8 +321,9 @@ including the admin.
 
 | Parameter                | Meaning                                               | Bounds                         |
 |--------------------------|-------------------------------------------------------|--------------------------------|
-| `oracle`                 | SEP-40 price feed address                             | any                            |
+| `oracle`                 | SEP-40 price feed address                             | `decimals()` ≤ 38 (§10)        |
 | `insurance_fund`         | Insurance fund contract address                       | any                            |
+| `deployer`               | Co-signs `upgrade`; normally the Market Manager       | —                              |
 | `name`                   | Market name                                           | any                            |
 | `insolvency_ltv_bps`     | LTV above which a liquidation is treated as insolvent | `9500..=10000`, default `9850` |
 | `update_in_queue_period` | Governance timelock for all config changes            | 60 s to 10 years               |
@@ -335,6 +341,15 @@ so the manager's queue / apply (§8) works with the market admin's signature.
 The oracle can't be swapped either. The market rejects a price stamped more
 than 6 minutes ago, but behind the Aggregated Oracle a stalled push feed can
 keep pricing operations for hours (§10).
+
+The `deployer` is written once like the rest of this table, by design: its
+signature on `upgrade` can't move to another key, and changing anything here
+takes a code upgrade (§8). An `upgrade` that fails says why in its simulation:
+`Error(Auth, InvalidAction)` comes with a diagnostic event naming the address
+whose authorization failed, and `Error(Storage, MissingValue)` means no wasm
+with that hash was uploaded. A contract or test calling `try_upgrade` gets
+`Error(Context, InvalidAction)` for both, because the host hides a callee's
+recoverable host errors from its caller.
 
 `update_in_queue_period` is worth a look before you supply. It's the delay on
 every economic change, and it's chosen at deployment. The contract only
@@ -438,6 +453,11 @@ even in the same ledger. With debt open, `deposit` and `add_collateral` need a
 readable price for the pool's asset, since liquidation prices every position of
 the obligation. Dust deposited before a feed fails is not covered: liquidation
 waits for that price too.
+
+The constructor refuses a feed that reports more than 38 decimals
+(`OracleUnusableAtConstruction`) but accepts one that doesn't answer yet. Each
+minimum collateral check reads the decimals again and returns
+`OracleDecimalsUnsupported` above 38.
 
 If the market points at the Aggregated Oracle, that contract takes a median
 across several SEP-40 feeds and adds a deviation check on top. It stamps the

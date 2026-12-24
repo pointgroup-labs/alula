@@ -94,7 +94,7 @@ All require the obligation user's authorization.
 | `deposit` | `user, pool_address, amount, referrer` | Supply to earn yield; mints j-tokens. With open debt, needs a readable price for the pool's asset. |
 | `withdraw` | `user, pool_address, amount, referrer` | Actual amount capped to keep the position at its Open-LTV. `i128::MAX` = withdraw all available. |
 | `simulate_withdraw` | `user, pool_address, amount, referrer` → `WithdrawResult` | Read-only preview of a withdraw. |
-| `add_collateral` | `user, pool_address, amount, referrer` | Collateral-only supply — always healthily withdrawable, earns no interest. With open debt, needs a readable price for the pool's asset. |
+| `add_collateral` | `user, pool_address, amount, referrer` | Collateral-only supply — always healthily withdrawable, earns no interest. Counts toward the pool's `supply_limit` (`PoolSupplyLimitExceeded`). With open debt, needs a readable price for the pool's asset. |
 | `remove_collateral` | `user, pool_address, amount, referrer` | Capped to Open-LTV; `i128::MAX` removes all available. |
 | `borrow` | `user, pool_address, amount, referrer` | Draw a loan against collateral; accrues d-tokens. |
 | `repay` | `user, pool_address, amount, referrer` | Repay debt; excess is ignored. `i128::MAX` = repay entire debt. |
@@ -243,6 +243,9 @@ releases.
 | 500 | `OracleDoesNotKnowAssetPrice` | No price for asset. |
 | 501 | `OracleStalePrice` | Price older than the max allowed age. |
 | 502 | `NonPositiveOraclePrice` | Oracle returned ≤ 0. |
+| 503 | `OracleUnusableAtConstruction` | Constructor: the oracle reports more than 38 decimals. |
+| 504 | `OracleDecimalsUnsupported` | Minimum collateral check: the oracle reports more than 38 decimals. |
+| 505 | `TokenDecimalsUnsupported` | `apply_pool_set` for a new pool: the token reports more than 38 decimals. |
 | 600 | `InvalidLiquidationInputs` | Malformed liquidation request. |
 | 601 | `ObligationIsHealthy` | Position not liquidatable. |
 | 602 | `ObligationContainsOpenCoverBadDebtRequests` | Pending bad-debt requests block the action. |
