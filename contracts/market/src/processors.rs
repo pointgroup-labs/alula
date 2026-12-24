@@ -1,8 +1,9 @@
 use insurance_fund_interface::{CoverageStatus, InsuranceFundClient, IssueRequestResult};
+#[cfg(not(feature = "certora"))]
 use moderc3156::FlashLoanClient;
 use soroban_fixed_point_math::FixedPoint;
 use soroban_sdk::{
-    Address, Env, Map, Vec, map as smap,
+    Address, Env, Map, Vec,
     token::{self, TokenClient},
 };
 
@@ -15,113 +16,112 @@ use crate::{
         require_borrows_on_market_allowed, require_deposits_on_market_allowed, require_nonnegative,
         require_positive,
     },
-    obligation::{Obligation, ObligationKey, WithdrawResult},
-    oracle::Prices,
+    obligation::{
+        Obligation, ObligationKey, WithdrawResult, compute_min_collateral_threshold_scaled,
+    },
+    oracle::{self, Prices},
     pool::{Pool, PoolConfig},
     request::{
         LiquidateRequest, Request, RequestTransfers, StandardRequest, SwapExactTokensRequest,
         SwapForExactTokensRequest,
     },
+    smap,
     storage::{self, GlobalState},
     swap,
 };
 
-pub fn process_submit_requests_batch(
-    e: &Env,
-    requests: &Vec<Request>,
-    obligation_key: &ObligationKey,
-    referrer: &Option<Address>,
-) -> Result<(), MCError> {
-    let mut transfers = RequestTransfers::new(
-        e,
-        obligation_key.user.clone(),
-        referrer.clone(),
-        smap![&e],
-        smap![&e],
-        smap![&e],
-        None,
-    );
-    // Shared by the requests between external calls; a swap or token callback may move oracle state.
-    let mut prices = Prices::new(e);
-
-    for request in requests {
-        match request {
+macro_rules! submit_requests_batch {
+    (@open $e:ident, $obligation_key:ident, $referrer:ident) => {
+        RequestTransfers::new(
+            $e,
+            $obligation_key.user.clone(),
+            $referrer.clone(),
+            smap![&$e],
+            smap![&$e],
+            smap![&$e],
+            None,
+        )
+    };
+    (@request $request:ident, $e:ident, $obligation_key:ident, $referrer:ident, $transfers:expr, $prices:expr) => {
+        match $request {
             Request::Deposit(standard_request) => {
                 let new_transfers = process_deposit(
-                    e,
-                    obligation_key,
+                    $e,
+                    &mut $prices,
+                    $obligation_key,
                     &standard_request.pool_address,
                     standard_request.amount,
-                    referrer,
+                    $referrer,
                 )?;
 
-                transfers.merge(new_transfers)?;
+                $transfers.merge(new_transfers)?;
             }
             Request::Borrow(standard_request) => {
                 let new_transfers = process_borrow(
-                    e,
-                    &mut prices,
-                    obligation_key,
+                    $e,
+                    &mut $prices,
+                    $obligation_key,
                     &standard_request.pool_address,
                     standard_request.amount,
-                    referrer,
+                    $referrer,
                 )?;
 
-                transfers.merge(new_transfers)?;
+                $transfers.merge(new_transfers)?;
             }
             Request::Withdraw(standard_request) => {
                 let new_transfers = process_withdraw(
-                    e,
-                    &mut prices,
-                    obligation_key,
+                    $e,
+                    &mut $prices,
+                    $obligation_key,
                     &standard_request.pool_address,
                     standard_request.amount,
-                    referrer,
+                    $referrer,
                 )?;
 
-                transfers.merge(new_transfers)?;
+                $transfers.merge(new_transfers)?;
             }
             Request::Repay(standard_request) => {
                 let new_transfers = process_repay(
-                    e,
-                    obligation_key,
+                    $e,
+                    $obligation_key,
                     &standard_request.pool_address,
                     standard_request.amount,
-                    referrer,
+                    $referrer,
                 )?;
 
-                transfers.merge(new_transfers)?;
+                $transfers.merge(new_transfers)?;
             }
             Request::AddCollateral(standard_request) => {
                 let new_transfers = process_add_collateral(
-                    e,
-                    obligation_key,
+                    $e,
+                    &mut $prices,
+                    $obligation_key,
                     &standard_request.pool_address,
                     standard_request.amount,
-                    referrer,
+                    $referrer,
                 )?;
 
-                transfers.merge(new_transfers)?;
+                $transfers.merge(new_transfers)?;
             }
             Request::RemoveCollateral(standard_request) => {
                 let new_transfers = process_remove_collateral(
-                    e,
-                    &mut prices,
-                    obligation_key,
+                    $e,
+                    &mut $prices,
+                    $obligation_key,
                     &standard_request.pool_address,
                     standard_request.amount,
-                    referrer,
+                    $referrer,
                 )?;
 
-                transfers.merge(new_transfers)?;
+                $transfers.merge(new_transfers)?;
             }
             Request::FlashBorrow(standard_request) => {
-                transfers.flush_transfers(e)?;
+                $transfers.flush_transfers($e)?;
 
                 let new_transfers =
-                    process_flash_borrow(e, &obligation_key.user, standard_request)?;
-                transfers.merge(new_transfers)?;
-                prices = Prices::new(e);
+                    process_flash_borrow($e, &$obligation_key.user, standard_request)?;
+                $transfers.merge(new_transfers)?;
+                $prices = Prices::new($e);
             }
             Request::SwapExactTokens(SwapExactTokensRequest {
                 swap_provider,
@@ -129,17 +129,17 @@ pub fn process_submit_requests_batch(
                 amount_in,
                 min_amount_out,
             }) => {
-                transfers.flush_transfers(e)?;
+                $transfers.flush_transfers($e)?;
 
                 process_swap_exact(
-                    e,
+                    $e,
                     &swap_provider,
-                    &obligation_key.user,
+                    &$obligation_key.user,
                     &path,
                     amount_in,
                     min_amount_out,
                 )?;
-                prices = Prices::new(e);
+                $prices = Prices::new($e);
             }
             Request::SwapForExactTokens(SwapForExactTokensRequest {
                 swap_provider,
@@ -147,17 +147,17 @@ pub fn process_submit_requests_batch(
                 max_amount_in,
                 amount_out,
             }) => {
-                transfers.flush_transfers(e)?;
+                $transfers.flush_transfers($e)?;
 
                 process_swap_for_exact(
-                    e,
+                    $e,
                     &swap_provider,
-                    &obligation_key.user,
+                    &$obligation_key.user,
                     &path,
                     max_amount_in,
                     amount_out,
                 )?;
-                prices = Prices::new(e);
+                $prices = Prices::new($e);
             }
             Request::Liquidate(LiquidateRequest {
                 borrower_obligation_key,
@@ -166,27 +166,91 @@ pub fn process_submit_requests_batch(
                 repay_amount,
                 min_demanded_collateral_amount,
             }) => {
-                transfers.flush_transfers(e)?;
-                prices = Prices::new(e);
+                $transfers.flush_transfers($e)?;
+                $prices = Prices::new($e);
 
                 let liquidation_transfers = process_liquidate(
-                    e,
-                    &mut prices,
-                    obligation_key,
+                    $e,
+                    &mut $prices,
+                    $obligation_key,
                     &borrower_obligation_key,
                     &borrow_pool_address,
                     &collateral_pool_address,
                     repay_amount,
                     min_demanded_collateral_amount,
                 )?;
-                liquidation_transfers.execute_transfers(e)?;
-                prices = Prices::new(e);
+                liquidation_transfers.execute_transfers($e)?;
+                $prices = Prices::new($e);
             }
-        };
-    }
+        }
+    };
+    (@each $requests:ident, $e:ident, $obligation_key:ident, $referrer:ident, $transfers:ident, $prices:ident) => {
+        for request in $requests {
+            submit_requests_batch!(@request request, $e, $obligation_key, $referrer, $transfers, $prices);
+        }
+    };
+    (@unrolled $requests:ident, $e:ident, $obligation_key:ident, $referrer:ident, $transfers:ident, $prices:ident) => {
+        let mut requests = $requests.into_iter();
+        if let Some(request) = requests.next() {
+            process_batch_request($e, request, $obligation_key, $referrer, &mut $transfers, &mut $prices)?;
+        }
+        if let Some(request) = requests.next() {
+            process_batch_request($e, request, $obligation_key, $referrer, &mut $transfers, &mut $prices)?;
+        }
+    };
+    ($(#[$attr:meta])* $vis:vis fn $name:ident $(<const $n:ident: usize>)? (requests: $requests:ty) $iterate:ident) => {
+        $(#[$attr])*
+        $vis fn $name $(<const $n: usize>)? (
+            e: &Env,
+            requests: $requests,
+            obligation_key: &ObligationKey,
+            referrer: &Option<Address>,
+        ) -> Result<(), MCError> {
+            $(const { assert!($n <= 2) };)?
+            let mut transfers = submit_requests_batch!(@open e, obligation_key, referrer);
+            // Shared by the requests between external calls; a swap or token callback may move oracle state.
+            let mut prices = Prices::new(e);
 
-    transfers.execute_transfers(e)?;
+            submit_requests_batch!(@$iterate requests, e, obligation_key, referrer, transfers, prices);
 
+            transfers.execute_transfers(e)?;
+
+            Ok(())
+        }
+    };
+}
+
+submit_requests_batch! {
+    #[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::batch))]
+    pub fn process_submit_requests_batch(requests: &Vec<Request>) each
+}
+
+#[cfg(feature = "certora")]
+submit_requests_batch! {
+    #[inline(always)]
+    pub fn process_submit_requests_batch_of<const N: usize>(requests: [Request; N]) unrolled
+}
+
+#[cfg(any(feature = "certora", feature = "testutils"))]
+pub fn process_batch_opening<'a>(
+    e: &'a Env,
+    obligation_key: &ObligationKey,
+    referrer: &Option<Address>,
+) -> RequestTransfers<'a> {
+    submit_requests_batch!(@open e, obligation_key, referrer)
+}
+
+#[cfg(any(feature = "certora", feature = "testutils"))]
+#[inline(always)]
+pub fn process_batch_request<'a>(
+    e: &'a Env,
+    request: Request,
+    obligation_key: &ObligationKey,
+    referrer: &Option<Address>,
+    transfers: &mut RequestTransfers<'a>,
+    prices: &mut Prices,
+) -> Result<(), MCError> {
+    submit_requests_batch!(@request request, e, obligation_key, referrer, (*transfers), (*prices));
     Ok(())
 }
 
@@ -220,6 +284,10 @@ pub fn process_get_global_state(e: &Env) -> GlobalState {
     }
 }
 
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_admin::initialize_pool)
+)]
 pub fn process_initialize_pool(
     e: &Env,
     token_address: &Address,
@@ -233,6 +301,9 @@ pub fn process_initialize_pool(
     let name = token_client.name();
     let token_symbol = token_client.symbol();
     let token_decimals = token_client.decimals();
+    if token_decimals > MAX_TOKEN_DECIMALS {
+        return Err(MCError::TokenDecimalsUnsupported);
+    }
 
     events::initialize_pool(e, token_address, &pool_address, &token_symbol);
 
@@ -271,8 +342,10 @@ pub fn process_initialize_pool(
     Ok(pool_address)
 }
 
+#[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::deposit))]
 pub fn process_deposit<'a>(
     e: &'a Env,
+    prices: &mut Prices,
     obligation_key: &ObligationKey,
     pool_address: &Address,
     amount: i128,
@@ -285,20 +358,12 @@ pub fn process_deposit<'a>(
     pool.require_deposit_enabled()?;
     pool.require_bad_debt_unlocked(e)?;
     pool.accrue_interest(e)?;
+    pool.require_within_supply_limit(amount)?;
 
-    let supply_limit = pool.config.health_config.supply_limit;
-    if supply_limit != 0 {
-        // 0 indicates unlimited supply
-        let new_supply = pool.total_supply()?.checked_add(amount).map_over_or_underflow()?;
-
-        if new_supply > supply_limit {
-            return Err(MCError::PoolSupplyLimitExceeded);
-        }
-    }
-
-    let mut obligation = Obligation::try_get(e, obligation_key).unwrap_or(Obligation::new(e));
+    let mut obligation = Obligation::get_or_new(e, obligation_key);
     obligation.require_no_borrow_position_exists(pool_address)?;
     obligation.require_no_active_cover_bad_debt_requests_exists()?;
+    obligation.require_priced_if_borrowing(e, prices, &pool)?;
 
     let deposit_result = obligation.deposit(e, &pool, amount, referrer)?;
     pool.deposit(e, &deposit_result)?;
@@ -328,6 +393,7 @@ pub fn process_deposit<'a>(
     Ok(transfers)
 }
 
+#[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::borrow))]
 pub fn process_borrow<'a>(
     e: &'a Env,
     prices: &mut Prices,
@@ -378,8 +444,10 @@ pub fn process_borrow<'a>(
     Ok(transfers)
 }
 
+#[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::add_collateral))]
 pub fn process_add_collateral<'a>(
     e: &'a Env,
+    prices: &mut Prices,
     obligation_key: &ObligationKey,
     pool_address: &Address,
     amount: i128,
@@ -387,13 +455,15 @@ pub fn process_add_collateral<'a>(
 ) -> Result<RequestTransfers<'a>, MCError> {
     require_positive(amount)?;
 
-    let mut obligation = Obligation::try_get(e, obligation_key).unwrap_or(Obligation::new(e));
+    let mut obligation = Obligation::get_or_new(e, obligation_key);
     obligation.require_no_active_cover_bad_debt_requests_exists()?;
     obligation.require_no_borrow_position_exists(pool_address)?;
     obligation.accrue_interest(e)?;
 
     let mut pool = Pool::try_get(e, pool_address)?;
     pool.require_add_collateral_enabled()?;
+    pool.require_within_supply_limit(amount)?;
+    obligation.require_priced_if_borrowing(e, prices, &pool)?;
 
     let add_collateral_result = obligation.add_collateral(e, &pool, amount, referrer)?;
     pool.add_collateral(e, &add_collateral_result)?;
@@ -420,6 +490,7 @@ pub fn process_add_collateral<'a>(
     Ok(transfers)
 }
 
+#[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::repay))]
 pub fn process_repay<'a>(
     e: &'a Env,
     obligation_key: &ObligationKey,
@@ -469,6 +540,7 @@ pub fn process_repay<'a>(
     Ok(transfers)
 }
 
+#[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::remove_collateral))]
 pub fn process_remove_collateral<'a>(
     e: &'a Env,
     prices: &mut Prices,
@@ -551,13 +623,22 @@ pub fn process_flash_borrow<'a>(
     storage::set_flash_reserved(e, pool_address, *amount);
 
     let token_client = token::Client::new(e, &pool.token_address);
+    #[cfg(not(feature = "certora"))]
     token_client.transfer(&e.current_contract_address(), user, amount);
+    #[cfg(feature = "certora")]
+    crate::certora_spec::external::transfer(
+        &token_client,
+        &e.current_contract_address(),
+        user,
+        amount,
+    );
 
     events::flash_borrow(e, user, pool_address, *amount);
 
     Ok(RequestTransfers::new(e, user.clone(), None, smap![e], smap![e], smap![e], Some(request)))
 }
 
+#[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::withdraw))]
 pub fn process_withdraw<'a>(
     e: &'a Env,
     prices: &mut Prices,
@@ -635,6 +716,7 @@ pub fn process_simulate_withdraw(
     Ok(withdraw_result)
 }
 
+#[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::flash_loan))]
 pub fn process_flash_loan(
     e: &Env,
     initiator: &Address,
@@ -653,14 +735,43 @@ pub fn process_flash_loan(
     let fees = amount.fixed_mul_ceil(flash_loan_fee_bps, BPS_FACTOR).map_over_or_underflow()?;
 
     let token_client = token::Client::new(e, &pool.token_address);
+    #[cfg(not(feature = "certora"))]
     token_client.transfer(&e.current_contract_address(), contract, &amount);
+    #[cfg(feature = "certora")]
+    crate::certora_spec::external::transfer(
+        &token_client,
+        &e.current_contract_address(),
+        contract,
+        &amount,
+    );
 
-    let flash_loan_taker_client = FlashLoanClient::new(e, contract);
-    flash_loan_taker_client.exec_op(initiator, &pool.token_address, &amount, &fees);
+    #[cfg(not(feature = "certora"))]
+    {
+        let flash_loan_taker_client = FlashLoanClient::new(e, contract);
+        flash_loan_taker_client.exec_op(initiator, &pool.token_address, &amount, &fees);
+    }
+    #[cfg(feature = "certora")]
+    crate::certora_spec::external::exec_op(
+        e,
+        contract,
+        initiator,
+        &pool.token_address,
+        &amount,
+        &fees,
+    );
 
     let amount_to_repay = amount.checked_add(fees).map_over_or_underflow()?;
 
+    #[cfg(not(feature = "certora"))]
     token_client.transfer_from(
+        &e.current_contract_address(),
+        contract,
+        &e.current_contract_address(),
+        &amount_to_repay,
+    );
+    #[cfg(feature = "certora")]
+    crate::certora_spec::external::transfer_from(
+        &token_client,
         &e.current_contract_address(),
         contract,
         &e.current_contract_address(),
@@ -676,6 +787,7 @@ pub fn process_flash_loan(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::liquidate))]
 pub fn process_liquidate<'a>(
     e: &'a Env,
     prices: &mut Prices,
@@ -722,7 +834,11 @@ pub fn process_liquidate<'a>(
         Obligation::try_get(e, liquidator_obligation_key).ok();
 
     if liquidation_result.j_tokens_seized.is_positive() {
+        #[cfg(not(feature = "certora-steps"))]
         let mut liquidator_obligation = liquidator_event_obligation.unwrap_or(Obligation::new(e));
+        #[cfg(feature = "certora-steps")]
+        let mut liquidator_obligation =
+            liquidator_event_obligation.unwrap_or_else(|| Obligation::new(e));
 
         liquidator_obligation.liquidation_increase_j_tokens(
             e,
@@ -806,12 +922,138 @@ pub fn process_liquidate<'a>(
     Ok(transfers)
 }
 
+// Each `*_body` macro here expands in place in its shipped function, keeping that code unchanged,
+// and in a standalone fn that a prover build summarizes.
+macro_rules! issue_cover_borrow_body {
+    (
+        $e:ident,
+        $obligation_key:ident,
+        $obligation:ident,
+        $insurance_fund_client:ident,
+        $prices:expr,
+        $dust_value:ident,
+        $pool_address:ident,
+        $borrow_position:ident,
+        $borrow_positions_to_remove:ident,
+        $next:expr
+    ) => {{
+        let mut pool = Pool::try_get($e, &$pool_address).map_err(|_| {
+            events::pool_is_unexpectedly_missing_in_storage($e, &$pool_address);
+
+            MCError::InternalError
+        })?;
+        let obligation_debt_on_pool =
+            pool.compute_tokens_from_d_tokens_ceil($e, $borrow_position.d_tokens)?;
+        // At a zero threshold nothing is dust. A debt price that cannot be read sends the debt to the fund as
+        // before, so an outage cannot keep the pool unlocked.
+        let is_dust = $dust_value > 0
+            && matches!(
+                oracle::get_asset_value_ceil(
+                    $e,
+                    &mut $prices,
+                    obligation_debt_on_pool,
+                    &pool.token_address,
+                    pool.token_decimals,
+                ),
+                Ok(value) if value <= $dust_value
+            );
+        let effective_coverage = if is_dust {
+            0
+        } else {
+            let token_client = token::Client::new($e, &pool.token_address);
+            let market_balance_before = token_client.balance(&$e.current_contract_address());
+
+            #[cfg(not(feature = "certora"))]
+            let coverage = $insurance_fund_client
+                .request_coverage(&pool.token_address, &obligation_debt_on_pool);
+            #[cfg(feature = "certora")]
+            let coverage = crate::certora_spec::external::request_coverage(
+                &$insurance_fund_client,
+                &pool.token_address,
+                &obligation_debt_on_pool,
+            );
+            match coverage {
+                IssueRequestResult::Recorded(request_id) => {
+                    if $obligation
+                        .insurance_fund_requests_ids
+                        .contains_key(($pool_address.clone(), request_id))
+                    {
+                        events::insurance_fund_duplicate_request_id(
+                            $e,
+                            $obligation_key,
+                            $pool_address,
+                            request_id,
+                        );
+
+                        return Err(MCError::DependencyContractError);
+                    }
+
+                    let duration = storage::get_bad_debt_lock_d($e);
+                    let request_deadline =
+                        $e.ledger().timestamp().checked_add(duration).map_over_or_underflow()?;
+                    // Pool deadline is monotonically extended (used as withdraw-gate);
+                    // per-request deadline is stored on the obligation entry below so
+                    // older requests keep their original cancellation eligibility.
+                    pool.bad_debt_lock_d = request_deadline;
+                    pool.bad_debt_request_count =
+                        pool.bad_debt_request_count.checked_add(1).map_over_or_underflow()?;
+                    pool.set($e);
+
+                    events::pool_bad_debt_locked($e, &$pool_address, pool.bad_debt_lock_d);
+
+                    $obligation
+                        .insurance_fund_requests_ids
+                        .set(($pool_address, request_id), request_deadline);
+                    $next;
+                }
+                IssueRequestResult::Immediate(covered_amount) => {
+                    let market_balance_after = token_client.balance(&$e.current_contract_address());
+                    let actual_received = market_balance_after - market_balance_before; // safe
+
+                    // Verify the insurance fund transferred what it claimed
+                    if actual_received != covered_amount {
+                        events::inconsistent_immediate_insurance_fund_coverage(
+                            $e,
+                            $obligation_key,
+                            $pool_address,
+                            actual_received,
+                            covered_amount,
+                        );
+
+                        return Err(MCError::DependencyContractError);
+                    }
+
+                    // Cap coverage to actual debt (defensive, shouldn't happen with well-behaved fund)
+                    i128::min(obligation_debt_on_pool, actual_received)
+                }
+            }
+        };
+
+        // Socialize any uncovered portion: add what was received to available,
+        // and remove full debt - the gap reduces j-token value for suppliers
+        pool.adjust_total_available($e, effective_coverage)?;
+        pool.adjust_total_borrowed(
+            $e,
+            obligation_debt_on_pool.checked_neg().map_over_or_underflow()?,
+        )?;
+        pool.adjust_total_d_tokens(
+            $e,
+            $borrow_position.d_tokens.checked_neg().map_over_or_underflow()?,
+        )?;
+        pool.cap_take_rate_fees_at_backing()?;
+
+        pool.set($e);
+        $borrow_positions_to_remove.push_back($pool_address);
+    }};
+}
+
 pub fn process_issue_cover_bad_debt(e: &Env, obligation_key: ObligationKey) -> Result<(), MCError> {
     let mut prices = Prices::new(e);
     let mut obligation = Obligation::try_get(e, &obligation_key)?;
     obligation.accrue_interest(e)?;
     obligation.require_borrow_exists()?;
     obligation.require_no_liquidatable_collateral_exists(e, &mut prices)?;
+    obligation.require_insolvent(e, &mut prices)?;
     obligation.require_no_active_cover_bad_debt_requests_exists()?;
 
     let insurance_fund = storage::get_insurance_fund(e);
@@ -820,88 +1062,36 @@ pub fn process_issue_cover_bad_debt(e: &Env, obligation_key: ObligationKey) -> R
     let borrow_pools = obligation.borrows.keys();
     let mut borrow_positions_to_remove: Vec<Address> = Vec::new(e);
 
+    // A debt worth no more than this is written off at once, however much collateral is left: a fund request
+    // would lock the borrow pool until its deadline over a few dollars.
+    let dust_value = compute_min_collateral_threshold_scaled(e)?;
+
     for (pool_address, borrow_position) in obligation.borrows.iter() {
-        let mut pool = Pool::try_get(e, &pool_address).map_err(|_| {
-            events::pool_is_unexpectedly_missing_in_storage(e, &pool_address);
-
-            MCError::InternalError
-        })?;
-        let obligation_debt_on_pool =
-            pool.compute_tokens_from_d_tokens_ceil(e, borrow_position.d_tokens)?;
-
-        let token_client = token::Client::new(e, &pool.token_address);
-        let market_balance_before = token_client.balance(&e.current_contract_address());
-
-        match insurance_fund_client.request_coverage(&pool.token_address, &obligation_debt_on_pool)
-        {
-            IssueRequestResult::Recorded(request_id) => {
-                if obligation
-                    .insurance_fund_requests_ids
-                    .contains_key((pool_address.clone(), request_id))
-                {
-                    events::insurance_fund_duplicate_request_id(
-                        e,
-                        obligation_key,
-                        pool_address,
-                        request_id,
-                    );
-
-                    return Err(MCError::DependencyContractError);
-                }
-
-                let duration = storage::get_bad_debt_lock_d(e);
-                let request_deadline =
-                    e.ledger().timestamp().checked_add(duration).map_over_or_underflow()?;
-                // Pool deadline is monotonically extended (used as withdraw-gate);
-                // per-request deadline is stored on the obligation entry below so
-                // older requests keep their original cancellation eligibility.
-                pool.bad_debt_lock_d = request_deadline;
-                pool.bad_debt_request_count =
-                    pool.bad_debt_request_count.checked_add(1).map_over_or_underflow()?;
-                pool.set(e);
-
-                events::pool_bad_debt_locked(e, &pool_address, pool.bad_debt_lock_d);
-
-                obligation
-                    .insurance_fund_requests_ids
-                    .set((pool_address, request_id), request_deadline);
-            }
-            IssueRequestResult::Immediate(covered_amount) => {
-                let market_balance_after = token_client.balance(&e.current_contract_address());
-                let actual_received = market_balance_after - market_balance_before; // safe
-
-                // Verify the insurance fund transferred what it claimed
-                if actual_received != covered_amount {
-                    events::inconsistent_immediate_insurance_fund_coverage(
-                        e,
-                        obligation_key,
-                        pool_address,
-                        actual_received,
-                        covered_amount,
-                    );
-
-                    return Err(MCError::DependencyContractError);
-                }
-
-                // Cap coverage to actual debt (defensive, shouldn't happen with well-behaved fund)
-                let effective_coverage = i128::min(obligation_debt_on_pool, actual_received);
-
-                // Socialize any uncovered portion: add what was received to available,
-                // and remove full debt - the gap reduces j-token value for suppliers
-                pool.adjust_total_available(e, effective_coverage)?;
-                pool.adjust_total_borrowed(
-                    e,
-                    obligation_debt_on_pool.checked_neg().map_over_or_underflow()?,
-                )?;
-                pool.adjust_total_d_tokens(
-                    e,
-                    borrow_position.d_tokens.checked_neg().map_over_or_underflow()?,
-                )?;
-
-                pool.set(e);
-                borrow_positions_to_remove.push_back(pool_address);
-            }
-        }
+        #[cfg(not(feature = "certora-modular"))]
+        issue_cover_borrow_body!(
+            e,
+            obligation_key,
+            obligation,
+            insurance_fund_client,
+            prices,
+            dust_value,
+            pool_address,
+            borrow_position,
+            borrow_positions_to_remove,
+            continue
+        );
+        #[cfg(feature = "certora-modular")]
+        issue_cover_borrow(
+            e,
+            obligation_key.clone(),
+            &mut obligation,
+            &insurance_fund_client,
+            &mut prices,
+            dust_value,
+            pool_address,
+            borrow_position,
+            &mut borrow_positions_to_remove,
+        )?;
     }
 
     for pool_address in borrow_positions_to_remove {
@@ -967,9 +1157,45 @@ pub fn process_issue_cover_bad_debt(e: &Env, obligation_key: ObligationKey) -> R
     Ok(())
 }
 
+#[cfg(any(feature = "certora-modular", feature = "testutils"))]
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_cover::issue_cover_borrow)
+)]
+#[allow(clippy::too_many_arguments)]
+pub fn issue_cover_borrow(
+    e: &Env,
+    obligation_key: ObligationKey,
+    obligation: &mut Obligation,
+    insurance_fund_client: &InsuranceFundClient,
+    prices: &mut Prices,
+    dust_value: i128,
+    pool_address: Address,
+    borrow_position: crate::obligation::BorrowPosition,
+    borrow_positions_to_remove: &mut Vec<Address>,
+) -> Result<(), MCError> {
+    issue_cover_borrow_body!(
+        e,
+        obligation_key,
+        obligation,
+        insurance_fund_client,
+        *prices,
+        dust_value,
+        pool_address,
+        borrow_position,
+        borrow_positions_to_remove,
+        return Ok(())
+    );
+    Ok(())
+}
+
 /// Applies the loss-socialization accounting that closes out a single bad-debt request:
 /// credits any recovered tokens, removes the borrower's debt and d-tokens from the pool,
 /// decrements the pending-request count, and clears the lock when no requests remain.
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_risk::settle_bad_debt_request)
+)]
 fn settle_bad_debt_request(
     e: &Env,
     obligation: &mut Obligation,
@@ -986,6 +1212,7 @@ fn settle_bad_debt_request(
     pool.adjust_total_available(e, covered_amount)?;
     pool.adjust_total_borrowed(e, total_debt.checked_neg().map_over_or_underflow()?)?;
     pool.adjust_total_d_tokens(e, borrow_position.d_tokens.checked_neg().map_over_or_underflow()?)?;
+    pool.cap_take_rate_fees_at_backing()?;
 
     pool.bad_debt_request_count =
         pool.bad_debt_request_count.checked_sub(1).map_over_or_underflow()?;
@@ -999,6 +1226,123 @@ fn settle_bad_debt_request(
     obligation.try_remove_borrow_position(e, pool_address)?;
 
     Ok(())
+}
+
+macro_rules! claim_cover_request_body {
+    (
+        $e:ident,
+        $obligation_key:ident,
+        $obligation:expr,
+        $insurance_fund_client:ident,
+        $pool_address:ident,
+        $request_id:ident,
+        $request_deadline:ident,
+        $completed_requests:ident,
+        $skip:expr
+    ) => {{
+        let mut pool = Pool::try_get($e, &$pool_address).map_err(|_| {
+            events::pool_is_unexpectedly_missing_in_storage($e, &$pool_address);
+
+            MCError::InternalError
+        })?;
+
+        #[cfg(not(feature = "certora"))]
+        let request_status = $insurance_fund_client.get_status(&$request_id);
+        #[cfg(feature = "certora")]
+        let request_status =
+            crate::certora_spec::external::get_status(&$insurance_fund_client, &$request_id);
+        // Per-request deadline (set when the request was recorded). Newer requests
+        // on the same pool no longer push out this value, so older requests retain
+        // their original cancellation eligibility.
+        let timed_out = $e.ledger().timestamp() >= $request_deadline;
+
+        match request_status {
+            Some(CoverageStatus::Ready(approved_amount)) => {
+                let token_client = token::Client::new($e, &pool.token_address);
+                let balance_before = token_client.balance(&$e.current_contract_address());
+
+                $insurance_fund_client.claim_coverage(&$request_id);
+
+                let balance_after = token_client.balance(&$e.current_contract_address());
+                let actual_received = balance_after - balance_before;
+
+                if actual_received != approved_amount {
+                    // Soft-fail: emit event and skip this request so a single
+                    // misbehaving IF claim does not block other requests in the
+                    // same obligation from being settled or cancelled.
+                    events::insurance_fund_claim_mismatch(
+                        $e,
+                        $obligation_key.clone(),
+                        $pool_address.clone(),
+                        $request_id,
+                        approved_amount,
+                        actual_received,
+                    );
+                    $skip;
+                }
+
+                settle_bad_debt_request(
+                    $e,
+                    &mut $obligation,
+                    &mut pool,
+                    &$pool_address,
+                    actual_received,
+                )?;
+                $completed_requests.push_back(($pool_address, $request_id));
+            }
+            Some(CoverageStatus::Pending) if timed_out => {
+                // Deadline elapsed with the request still Pending: cancel and socialize
+                // the loss as zero-recovery so the pool can unlock without depending on
+                // Insurance Fund admin liveness.
+                $insurance_fund_client.cancel(&$request_id);
+
+                settle_bad_debt_request($e, &mut $obligation, &mut pool, &$pool_address, 0)?;
+                events::bad_debt_request_cancelled($e, &$pool_address, $request_id, false);
+                $completed_requests.push_back(($pool_address, $request_id));
+            }
+            Some(CoverageStatus::Pending) => {
+                // Still Pending and deadline not yet reached — leave for a later call.
+            }
+            None if timed_out => {
+                // Request is missing from the Insurance Fund (e.g. its persistent
+                // storage entry was archived after TTL). Without this branch the pool
+                // would stay locked forever because `bad_debt_request_count` could
+                // never be decremented. Treat as zero-recovery local cleanup; do NOT
+                // call `IF.cancel` since the request is already gone.
+                events::insurance_fund_missing_request(
+                    $e,
+                    $obligation_key.clone(),
+                    $pool_address.clone(),
+                    $request_id,
+                );
+                settle_bad_debt_request($e, &mut $obligation, &mut pool, &$pool_address, 0)?;
+                events::bad_debt_request_cancelled($e, &$pool_address, $request_id, true);
+                $completed_requests.push_back(($pool_address, $request_id));
+            }
+            None => {
+                // Missing before deadline is anomalous — emit event and skip rather
+                // than aborting the whole tx (preserves liveness for siblings).
+                events::insurance_fund_missing_request(
+                    $e,
+                    $obligation_key.clone(),
+                    $pool_address.clone(),
+                    $request_id,
+                );
+                $skip;
+            }
+        }
+    }};
+}
+
+#[cfg(feature = "certora-modular")]
+pub fn original_settle_bad_debt_request(
+    e: &Env,
+    obligation: &mut Obligation,
+    pool: &mut Pool,
+    pool_address: &Address,
+    actual_received: i128,
+) -> Result<(), MCError> {
+    settle_bad_debt_request_unsummarized(e, obligation, pool, pool_address, actual_received)
 }
 
 pub fn process_claim_cover_bad_debt_results(
@@ -1016,93 +1360,29 @@ pub fn process_claim_cover_bad_debt_results(
     for ((pool_address, request_id), request_deadline) in
         obligation.insurance_fund_requests_ids.iter()
     {
-        let mut pool = Pool::try_get(e, &pool_address).map_err(|_| {
-            events::pool_is_unexpectedly_missing_in_storage(e, &pool_address);
-
-            MCError::InternalError
-        })?;
-
-        let request_status = insurance_fund_client.get_status(&request_id);
-        // Per-request deadline (set when the request was recorded). Newer requests
-        // on the same pool no longer push out this value, so older requests retain
-        // their original cancellation eligibility.
-        let timed_out = e.ledger().timestamp() >= request_deadline;
-
-        match request_status {
-            Some(CoverageStatus::Ready(approved_amount)) => {
-                let token_client = token::Client::new(e, &pool.token_address);
-                let balance_before = token_client.balance(&e.current_contract_address());
-
-                insurance_fund_client.claim_coverage(&request_id);
-
-                let balance_after = token_client.balance(&e.current_contract_address());
-                let actual_received = balance_after - balance_before;
-
-                if actual_received != approved_amount {
-                    // Soft-fail: emit event and skip this request so a single
-                    // misbehaving IF claim does not block other requests in the
-                    // same obligation from being settled or cancelled.
-                    events::insurance_fund_claim_mismatch(
-                        e,
-                        obligation_key.clone(),
-                        pool_address.clone(),
-                        request_id,
-                        approved_amount,
-                        actual_received,
-                    );
-                    continue;
-                }
-
-                settle_bad_debt_request(
-                    e,
-                    &mut obligation,
-                    &mut pool,
-                    &pool_address,
-                    actual_received,
-                )?;
-                completed_requests.push_back((pool_address, request_id));
-            }
-            Some(CoverageStatus::Pending) if timed_out => {
-                // Deadline elapsed with the request still Pending: cancel and socialize
-                // the loss as zero-recovery so the pool can unlock without depending on
-                // Insurance Fund admin liveness.
-                insurance_fund_client.cancel(&request_id);
-
-                settle_bad_debt_request(e, &mut obligation, &mut pool, &pool_address, 0)?;
-                events::bad_debt_request_cancelled(e, &pool_address, request_id, false);
-                completed_requests.push_back((pool_address, request_id));
-            }
-            Some(CoverageStatus::Pending) => {
-                // Still Pending and deadline not yet reached — leave for a later call.
-            }
-            None if timed_out => {
-                // Request is missing from the Insurance Fund (e.g. its persistent
-                // storage entry was archived after TTL). Without this branch the pool
-                // would stay locked forever because `bad_debt_request_count` could
-                // never be decremented. Treat as zero-recovery local cleanup; do NOT
-                // call `IF.cancel` since the request is already gone.
-                events::insurance_fund_missing_request(
-                    e,
-                    obligation_key.clone(),
-                    pool_address.clone(),
-                    request_id,
-                );
-                settle_bad_debt_request(e, &mut obligation, &mut pool, &pool_address, 0)?;
-                events::bad_debt_request_cancelled(e, &pool_address, request_id, true);
-                completed_requests.push_back((pool_address, request_id));
-            }
-            None => {
-                // Missing before deadline is anomalous — emit event and skip rather
-                // than aborting the whole tx (preserves liveness for siblings).
-                events::insurance_fund_missing_request(
-                    e,
-                    obligation_key.clone(),
-                    pool_address.clone(),
-                    request_id,
-                );
-                continue;
-            }
-        }
+        #[cfg(not(feature = "certora-modular"))]
+        claim_cover_request_body!(
+            e,
+            obligation_key,
+            obligation,
+            insurance_fund_client,
+            pool_address,
+            request_id,
+            request_deadline,
+            completed_requests,
+            continue
+        );
+        #[cfg(feature = "certora-modular")]
+        claim_cover_request(
+            e,
+            &obligation_key,
+            &mut obligation,
+            &insurance_fund_client,
+            pool_address,
+            request_id,
+            request_deadline,
+            &mut completed_requests,
+        )?;
     }
 
     let settled = completed_requests.len();
@@ -1118,6 +1398,33 @@ pub fn process_claim_cover_bad_debt_results(
         events::claim_cover_bad_debt_results(e, obligation_key, Some(obligation), settled);
     }
 
+    Ok(())
+}
+
+#[cfg(feature = "certora-modular")]
+#[allow(clippy::too_many_arguments)]
+#[crate::summarized(crate::certora_spec::modular_risk::claim_cover_request)]
+pub fn claim_cover_request(
+    e: &Env,
+    obligation_key: &ObligationKey,
+    obligation: &mut Obligation,
+    insurance_fund_client: &InsuranceFundClient,
+    pool_address: Address,
+    request_id: u64,
+    request_deadline: u64,
+    completed_requests: &mut Vec<(Address, u64)>,
+) -> Result<(), MCError> {
+    claim_cover_request_body!(
+        e,
+        obligation_key,
+        *obligation,
+        insurance_fund_client,
+        pool_address,
+        request_id,
+        request_deadline,
+        completed_requests,
+        return Ok(())
+    );
     Ok(())
 }
 
@@ -1226,6 +1533,63 @@ pub fn process_distribute_pool_fees(
     Ok(())
 }
 
+macro_rules! fee_payout_body {
+    (
+        $e:ident,
+        $token_client:expr,
+        $market_addr:expr,
+        $insurance_fund_addr:expr,
+        $token_address:ident,
+        $bucket:ident,
+        $tolerant:ident,
+        $beneficiary_address:ident,
+        $share_bps:ident,
+        $amount:ident,
+        $skip:expr
+    ) => {
+        let $amount =
+            $bucket.fixed_mul_floor($share_bps as i128, BPS_FACTOR).map_over_or_underflow()?;
+        if $amount == 0 {
+            $skip;
+        }
+
+        if $tolerant {
+            #[cfg(not(feature = "certora"))]
+            if $token_client.try_transfer(&$market_addr, &$beneficiary_address, &$amount).is_err() {
+                $skip;
+            }
+            #[cfg(feature = "certora")]
+            if crate::certora_spec::external::transfer_refused(
+                &$token_client,
+                &$market_addr,
+                &$beneficiary_address,
+                &$amount,
+            ) {
+                $skip;
+            }
+        } else {
+            $token_client.transfer(&$market_addr, &$beneficiary_address, &$amount);
+        }
+
+        if $beneficiary_address == $insurance_fund_addr {
+            let fund_client = InsuranceFundClient::new($e, &$insurance_fund_addr);
+            if $tolerant {
+                // The tokens already moved; the fund in this repo counts reserves by balance.
+                #[cfg(not(feature = "certora"))]
+                let _ = fund_client.try_add_reserves($token_address, &$amount);
+                #[cfg(feature = "certora")]
+                crate::certora_spec::external::try_add_reserves(
+                    &fund_client,
+                    $token_address,
+                    &$amount,
+                );
+            } else {
+                fund_client.add_reserves($token_address, &$amount);
+            }
+        }
+    };
+}
+
 /// Pays each beneficiary its floored share of `bucket` and returns the total paid; the remainder stays in
 /// the bucket.
 fn pay_fee_beneficiaries(
@@ -1241,34 +1605,67 @@ fn pay_fee_beneficiaries(
 
     let mut paid = 0_i128;
     for (beneficiary_address, share_bps) in beneficiaries.iter() {
-        let amount =
-            bucket.fixed_mul_floor(share_bps as i128, BPS_FACTOR).map_over_or_underflow()?;
-        if amount == 0 {
-            continue;
-        }
-
-        if tolerant {
-            if token_client.try_transfer(&market_addr, &beneficiary_address, &amount).is_err() {
-                continue;
-            }
-        } else {
-            token_client.transfer(&market_addr, &beneficiary_address, &amount);
-        }
-
-        if beneficiary_address == insurance_fund_addr {
-            let fund_client = InsuranceFundClient::new(e, &insurance_fund_addr);
-            if tolerant {
-                // The tokens already moved; the fund in this repo counts reserves by balance.
-                let _ = fund_client.try_add_reserves(token_address, &amount);
-            } else {
-                fund_client.add_reserves(token_address, &amount);
-            }
-        }
+        #[cfg(not(feature = "certora-steps"))]
+        fee_payout_body!(
+            e,
+            token_client,
+            market_addr,
+            insurance_fund_addr,
+            token_address,
+            bucket,
+            tolerant,
+            beneficiary_address,
+            share_bps,
+            amount,
+            continue
+        );
+        #[cfg(feature = "certora-steps")]
+        let amount = pay_fee_beneficiary(
+            e,
+            &token_client,
+            &market_addr,
+            &insurance_fund_addr,
+            token_address,
+            bucket,
+            tolerant,
+            beneficiary_address,
+            share_bps,
+        )?;
 
         paid = paid.checked_add(amount).map_over_or_underflow()?;
     }
 
     Ok(paid)
+}
+
+#[cfg(any(feature = "certora-steps", feature = "testutils"))]
+#[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::pay_fee_beneficiary))]
+#[allow(clippy::too_many_arguments)]
+pub fn pay_fee_beneficiary(
+    e: &Env,
+    token_client: &TokenClient,
+    market_addr: &Address,
+    insurance_fund_addr: &Address,
+    token_address: &Address,
+    bucket: i128,
+    tolerant: bool,
+    beneficiary_address: Address,
+    share_bps: u32,
+) -> Result<i128, MCError> {
+    fee_payout_body!(
+        e,
+        *token_client,
+        *market_addr,
+        *insurance_fund_addr,
+        token_address,
+        bucket,
+        tolerant,
+        beneficiary_address,
+        share_bps,
+        amount,
+        return Ok(0)
+    );
+    Ok(amount)
 }
 
 pub fn process_distribute_all_pools_fees(e: &Env) -> Result<(), MCError> {

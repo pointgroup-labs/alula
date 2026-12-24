@@ -95,7 +95,10 @@ pub fn require_borrows_on_market_allowed(e: &Env) -> Result<(), MCError> {
 
 #[inline(always)]
 pub fn require_deposits_on_market_allowed(e: &Env) -> Result<(), MCError> {
-    if !matches!(storage::get_market_status(e), MarketStatus::Active | MarketStatus::BorrowFrozen) {
+    if !matches!(
+        storage::get_market_status(e),
+        MarketStatus::Active | MarketStatus::BorrowFrozen | MarketStatus::BorrowFrozenByAdmin
+    ) {
         return Err(MCError::DepositForbiddenOnMarket);
     }
 
@@ -110,3 +113,17 @@ pub fn require_market_not_frozen(e: &Env) -> Result<(), MCError> {
 
     Ok(())
 }
+
+// Expanded in place in the shipped function, keeping its code unchanged, and in a standalone fn
+// that a prover build summarizes.
+macro_rules! market_data_pass_body {
+    ($e:ident, $pool_address:ident, $pools_data:ident) => {
+        let pool = Pool::try_get(&$e, &$pool_address).map_err(|_| {
+            events::pool_is_unexpectedly_missing_in_storage(&$e, &$pool_address);
+
+            MCError::InternalError
+        })?;
+        $pools_data.push_back(pool.get_pool_data(&$e)?);
+    };
+}
+pub(crate) use market_data_pass_body;

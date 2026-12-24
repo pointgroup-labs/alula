@@ -1,12 +1,12 @@
 use soroban_fixed_point_math::FixedPoint;
 use soroban_sdk::{
-    Address, Env, Map, Vec, contracttype, map as smap,
+    Address, Env, Map, Vec, contracttype,
     token::{self, TokenClient},
 };
 
 use crate::{
     constants::BPS_FACTOR, error::MCError, events, math_utils::MathUtils,
-    obligation::ObligationKey, pool::Pool, storage,
+    obligation::ObligationKey, pool::Pool, smap, storage,
 };
 #[contracttype]
 pub struct StandardRequest {
@@ -184,7 +184,15 @@ impl<'a> RequestTransfers<'a> {
                 .map_over_or_underflow()?;
             let repay_amount = amount.checked_add(flash_loan_fee).map_over_or_underflow()?;
 
+            #[cfg(not(feature = "certora"))]
             token_client.transfer(&self.user, e.current_contract_address(), &repay_amount);
+            #[cfg(feature = "certora")]
+            crate::certora_spec::external::transfer(
+                &token_client,
+                &self.user,
+                &e.current_contract_address(),
+                &repay_amount,
+            );
             // The principal was reserved, never removed, so only the reservation is released here.
             storage::clear_flash_reserved(e, &pool_address);
             pool.adjust_operation_fees_sum(e, flash_loan_fee)?;
@@ -205,9 +213,17 @@ impl<'a> RequestTransfers<'a> {
 
     fn execute_market_user_transfers(&self, e: &Env) -> Result<(), MCError> {
         for (token_address, amount) in self.user_transfers.iter() {
+            #[cfg(not(feature = "certora"))]
             TokenClient::new(self.e, &token_address).transfer(
                 &self.user,
                 self.e.current_contract_address(),
+                &amount,
+            );
+            #[cfg(feature = "certora")]
+            crate::certora_spec::external::transfer(
+                &TokenClient::new(self.e, &token_address),
+                &self.user,
+                &self.e.current_contract_address(),
                 &amount,
             );
         }
@@ -215,7 +231,15 @@ impl<'a> RequestTransfers<'a> {
         // Zero amounts are sent on purpose: a transfer-gated collateral token must see the
         // liquidator even when the seizure is paid in j-tokens (see liquidate.rs tests).
         for (token_address, amount) in self.market_transfers.iter() {
+            #[cfg(not(feature = "certora"))]
             TokenClient::new(self.e, &token_address).transfer(
+                &self.e.current_contract_address(),
+                &self.user,
+                &amount,
+            );
+            #[cfg(feature = "certora")]
+            crate::certora_spec::external::transfer(
+                &TokenClient::new(self.e, &token_address),
                 &self.e.current_contract_address(),
                 &self.user,
                 &amount,
@@ -224,7 +248,15 @@ impl<'a> RequestTransfers<'a> {
 
         if let Some(referrer) = &self.referrer {
             for (token_address, amount) in self.referrer_fee_transfers.iter() {
+                #[cfg(not(feature = "certora"))]
                 TokenClient::new(self.e, &token_address).transfer(
+                    &self.e.current_contract_address(),
+                    referrer,
+                    &amount,
+                );
+                #[cfg(feature = "certora")]
+                crate::certora_spec::external::transfer(
+                    &TokenClient::new(self.e, &token_address),
                     &self.e.current_contract_address(),
                     referrer,
                     &amount,

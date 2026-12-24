@@ -44,7 +44,10 @@ impl ChainlinkSep40AdapterContract {
         // A wrong id or unsupported decimals fails the deploy instead of the first read.
         let client = DataFeedsProxyClient::new(&e, &proxy);
         for (_, data_id) in feeds.iter() {
+            #[cfg(not(feature = "certora"))]
             client.latest_round(&data_id, &decimals);
+            #[cfg(feature = "certora")]
+            crate::certora_spec::external::latest_round(&client, &data_id, &decimals);
         }
         let storage = e.storage().instance();
         storage.set(&DataKey::Proxy, &proxy);
@@ -101,7 +104,16 @@ impl PriceFeedTrait for ChainlinkSep40AdapterContract {
         };
         let data_id = Self::feeds(e.clone()).get(token)?;
         let client = DataFeedsProxyClient::new(&e, &Self::proxy(e.clone()));
+        #[cfg(not(feature = "certora"))]
         let Ok(Ok(round)) = client.try_latest_round(&data_id, &Self::decimals(e.clone())) else {
+            return None;
+        };
+        #[cfg(feature = "certora")]
+        let Ok(Ok(round)) = crate::certora_spec::external::try_latest_round(
+            &client,
+            &data_id,
+            &Self::decimals(e.clone()),
+        ) else {
             return None;
         };
         let price = round.answer.to_i128()?;

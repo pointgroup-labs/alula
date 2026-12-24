@@ -1,4 +1,4 @@
-use soroban_fixed_point_math::{FixedPoint, SorobanFixedPoint};
+use soroban_fixed_point_math::FixedPoint;
 use soroban_sdk::{Address, BytesN, Env, Map, String, Vec, contracttype};
 
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
     error::MCError,
     events,
     interest_rate_model::{InterestRate, InterestRateModel},
-    math_utils::MathUtils,
+    math_utils::{self, MathUtils},
     misc::PoolData,
     obligation::{
         AddCollateralResult, BorrowResult, DepositResult, LiquidationResult, OperationFees,
@@ -260,6 +260,10 @@ impl Pool {
 
     // ---- Shares <—> Tokens Calculations ----
 
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::certora_spec::modular_liquidation::tokens_from_d_tokens_ceil)
+    )]
     pub fn compute_tokens_from_d_tokens_ceil(
         &self,
         e: &Env,
@@ -277,6 +281,10 @@ impl Pool {
 
     // # Returns
     // `(d_tokens, tokens)`: `[(i128, i128)]`, where `tokens` is the amount that is guaranteed to be represented by the `d_tokens`
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::processor_steps::d_tokens_from_tokens_ceil)
+    )]
     pub fn compute_d_tokens_from_tokens_ceil(
         &self,
         e: &Env,
@@ -307,6 +315,10 @@ impl Pool {
         Ok(d_tokens)
     }
 
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::processor_steps::tokens_from_j_tokens_floor)
+    )]
     pub fn compute_tokens_from_j_tokens_floor(
         &self,
         e: &Env,
@@ -322,6 +334,10 @@ impl Pool {
         Ok(tokens)
     }
 
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::processor_steps::tokens_from_j_tokens_ceil)
+    )]
     pub fn compute_tokens_from_j_tokens_ceil(
         &self,
         e: &Env,
@@ -339,6 +355,10 @@ impl Pool {
 
     // # Returns
     // `(j_tokens, tokens)`: `[(i128, i128)]`, where `tokens` is the amount that is guaranteed to be represented by the `j_tokens`
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::processor_steps::j_tokens_from_tokens_floor)
+    )]
     pub fn compute_j_tokens_from_tokens_floor(
         &self,
         e: &Env,
@@ -360,6 +380,10 @@ impl Pool {
         Ok((j_tokens, tokens))
     }
 
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::processor_steps::j_tokens_from_tokens_ceil)
+    )]
     pub fn compute_j_tokens_from_tokens_ceil(&self, tokens_amount: i128) -> Result<i128, MCError> {
         let j_tokens = Self::compute_shares_from_tokens_ceil(
             tokens_amount,
@@ -372,6 +396,10 @@ impl Pool {
 
     // Computes the number of tokens proportional to the given share of the tokens in the pool ceiled.
     // Intended to be used for both `jTokens` and `dTokens` related calculations
+    #[cfg_attr(
+        feature = "certora-shares",
+        crate::summarized(crate::shares::tokens_from_shares_ceil)
+    )]
     pub fn compute_tokens_from_shares_ceil(
         e: &Env,
         shares_amount: i128,
@@ -390,18 +418,18 @@ impl Pool {
 
             return Err(MCError::InternalError);
         }
-        let tokens_amount = SorobanFixedPoint::fixed_mul_ceil(
-            &shares_amount,
-            e,
-            &total_tokens_amount,
-            &total_shares_amount,
-        );
+        let tokens_amount =
+            math_utils::scaled_mul_ceil(e, shares_amount, total_tokens_amount, total_shares_amount);
 
         Ok(tokens_amount)
     }
 
     // Computes the number of tokens proportional to the given share of the tokens in the pool floored.
     // Intended to be used for both `jTokens` and `dTokens` related calculations
+    #[cfg_attr(
+        feature = "certora-shares",
+        crate::summarized(crate::shares::tokens_from_shares_floor)
+    )]
     pub fn compute_tokens_from_shares_floor(
         e: &Env,
         shares_amount: i128,
@@ -420,11 +448,11 @@ impl Pool {
 
             return Err(MCError::InternalError);
         }
-        let tokens_amount = SorobanFixedPoint::fixed_mul_floor(
-            &shares_amount,
+        let tokens_amount = math_utils::scaled_mul_floor(
             e,
-            &total_tokens_amount,
-            &total_shares_amount,
+            shares_amount,
+            total_tokens_amount,
+            total_shares_amount,
         );
 
         Ok(tokens_amount)
@@ -433,6 +461,10 @@ impl Pool {
     // Computes the shares amount which must be issued or burnt from a specific obligation based on
     // the provided tokens amount ceiled. Intended to be used for both `jTokens` and `dTokens` related
     // calculations
+    #[cfg_attr(
+        feature = "certora-shares",
+        crate::summarized(crate::shares::shares_from_tokens_ceil)
+    )]
     fn compute_shares_from_tokens_ceil(
         tokens_amount: i128,
         total_shares_amount: i128,
@@ -469,6 +501,10 @@ impl Pool {
     // Computes the shares amount which must be issued or burnt from a specific obligation based on
     // the provided tokens amount floored. Intended to be used for both `jTokens` and `dTokens` related
     // calculations
+    #[cfg_attr(
+        feature = "certora-shares",
+        crate::summarized(crate::shares::shares_from_tokens_floor)
+    )]
     fn compute_shares_from_tokens_floor(
         tokens_amount: i128,
         total_shares_amount: i128,
@@ -561,6 +597,25 @@ impl Pool {
         Ok(())
     }
 
+    // Collateral sits outside `total_supply`, so the limit adds it back. Comparing against the room left
+    // keeps an oversized `amount` at `PoolSupplyLimitExceeded` instead of an overflow.
+    pub fn require_within_supply_limit(&self, amount: i128) -> Result<(), MCError> {
+        let supply_limit = self.config.health_config.supply_limit;
+        if supply_limit == 0 {
+            return Ok(());
+        }
+        let room = self
+            .total_supply()?
+            .checked_add(self.total_collateral)
+            .and_then(|held| supply_limit.checked_sub(held))
+            .map_over_or_underflow()?;
+        if amount > room {
+            return Err(MCError::PoolSupplyLimitExceeded);
+        }
+
+        Ok(())
+    }
+
     pub fn require_borrow_preserves_ur_cap(
         &self,
         e: &Env,
@@ -640,6 +695,10 @@ impl Pool {
 
     // Computes the maximum available amount for borrowing that doesn't exceed the utilization
     // ratio limit on a pool
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::processor_steps::utilization_capped_borrow)
+    )]
     pub fn compute_available_utilization_ratio_capped_borrow(
         &self,
         e: &Env,
@@ -691,11 +750,28 @@ impl Pool {
         Ok(i128::max(supply, 0))
     }
 
+    // After a write-off the fee claim stays senior only up to what the pool still holds; the excess is
+    // interest that will never be paid, and the next deposit would otherwise fill it.
+    pub fn cap_take_rate_fees_at_backing(&mut self) -> Result<(), MCError> {
+        let backing =
+            self.total_available.checked_add(self.total_borrowed).map_over_or_underflow()?;
+        self.take_rate_fees_sum = i128::min(self.take_rate_fees_sum, backing);
+        Ok(())
+    }
+
     // Tries to get the pool from the contract's storage
     //
     // # Returns
     // - [`Ok(Pool)`] if a pool with the given address exists in the contract's storage
     // - [`Err(MCError::PoolDoesNotExist)`] otherwise
+    #[cfg_attr(
+        feature = "certora-summaries",
+        certora_summary::summarized(crate::certora_spec::summaries::pool_try_get)
+    )]
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::processor_steps::pool_try_get)
+    )]
     pub fn try_get(e: &Env, pool_address: &Address) -> Result<Self, MCError> {
         storage::get_pool(e, pool_address).ok_or(MCError::PoolDoesNotExist)
     }
@@ -724,6 +800,7 @@ impl Pool {
     //
     // # WARNING
     // Modifies the contract's storage
+    #[cfg_attr(feature = "certora-summaries", crate::summarized(crate::summaries::pool_set))]
     pub fn set(&self, e: &Env) {
         storage::set_pool(e, &self.pool_address, self);
     }
@@ -970,6 +1047,10 @@ impl PoolConfig {
     ///
     /// When `current_config` is `Some`, also enforces fee-bump constraints
     /// against the currently active config (used when updating a pool).
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::certora_spec::modular_admin::validate_config)
+    )]
     pub fn validate(&self, current_config: Option<PoolConfig>) -> Result<(), MCError> {
         let PoolConfig {
             health_config,
@@ -1002,8 +1083,8 @@ impl PoolConfig {
 #[contracttype]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct PoolHealthConfig {
-    // The maximum amount of supplied tokens that can be supplied in the pool(i.e., `available` +
-    // `total_borrowed`). 0 denotes unlimited supply
+    // The maximum amount of supplied tokens that can be supplied in the pool(i.e., `total_supply` +
+    // `total_collateral`). 0 denotes unlimited supply
     pub supply_limit: i128,
     // The maximum utilization ratio that is allowed to be reached via borrowing
     pub utilization_ratio_limit_bps: i128,
@@ -1112,4 +1193,71 @@ impl PoolHealthConfig {
 
 fn is_valid_bps_percent(value: i128) -> bool {
     (0..=BPS_FACTOR).contains(&value)
+}
+
+#[cfg(any(feature = "testutils", feature = "certora-shares"))]
+impl Pool {
+    pub fn original_tokens_from_shares_floor(
+        e: &Env,
+        shares: i128,
+        total_shares: i128,
+        total_tokens: i128,
+    ) -> Result<i128, MCError> {
+        #[cfg(feature = "certora-shares")]
+        return Self::compute_tokens_from_shares_floor_unsummarized(
+            e,
+            shares,
+            total_shares,
+            total_tokens,
+        );
+        #[cfg(not(feature = "certora-shares"))]
+        return Self::compute_tokens_from_shares_floor(e, shares, total_shares, total_tokens);
+    }
+
+    pub fn original_tokens_from_shares_ceil(
+        e: &Env,
+        shares: i128,
+        total_shares: i128,
+        total_tokens: i128,
+    ) -> Result<i128, MCError> {
+        #[cfg(feature = "certora-shares")]
+        return Self::compute_tokens_from_shares_ceil_unsummarized(
+            e,
+            shares,
+            total_shares,
+            total_tokens,
+        );
+        #[cfg(not(feature = "certora-shares"))]
+        return Self::compute_tokens_from_shares_ceil(e, shares, total_shares, total_tokens);
+    }
+
+    pub fn original_shares_from_tokens_floor(
+        tokens: i128,
+        total_shares: i128,
+        total_tokens: i128,
+    ) -> Result<i128, MCError> {
+        #[cfg(feature = "certora-shares")]
+        return Self::compute_shares_from_tokens_floor_unsummarized(
+            tokens,
+            total_shares,
+            total_tokens,
+        );
+        #[cfg(not(feature = "certora-shares"))]
+        return Self::compute_shares_from_tokens_floor(tokens, total_shares, total_tokens);
+    }
+
+    pub fn original_shares_from_tokens_ceil(
+        tokens: i128,
+        total_shares: i128,
+        total_tokens: i128,
+    ) -> Result<i128, MCError> {
+        #[cfg(feature = "certora-shares")]
+        return Self::compute_shares_from_tokens_ceil_unsummarized(
+            tokens,
+            total_shares,
+            total_tokens,
+        );
+        #[cfg(not(feature = "certora-shares"))]
+        return Self::compute_shares_from_tokens_ceil(tokens, total_shares, total_tokens);
+    }
 }

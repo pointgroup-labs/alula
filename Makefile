@@ -45,7 +45,7 @@ N := \033[0m
 
 .DEFAULT_GOAL := help
 .SILENT: help
-.PHONY: all build test clean help
+.PHONY: all build test clean help certora
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Helpers
@@ -163,8 +163,16 @@ test: build ## Run tests
 test/watch: build ## Run tests in watch mode
 	@cargo watch -x 'nextest run --workspace --lib'
 
+# LTO in the release profile leaves a fuzz build 177 coverage counters, and opt-level "z" halves its speed.
+# A scenario reads at most ~1.1 KB.
+FUZZ_RUN              := RUST_BACKTRACE=1 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
+                         $(CARGO_NIGHTLY) fuzz run --fuzz-dir=tests/fuzz --sanitizer=none
+
 test/fuzz: build ## Run fuzzing suite
-	@RUST_BACKTRACE=1 $(CARGO_NIGHTLY) fuzz run --fuzz-dir=tests/fuzz --sanitizer=none fuzz_target -- -max_len=1048576
+	@$(FUZZ_RUN) fuzz_target -- -max_len=2048
+
+test/fuzz/floor: build ## Run fuzzing suite at the 5 USD dust floor
+	@$(FUZZ_RUN) fuzz_target_floor -- -max_len=2048
 
 # ── Coverage ──────────────────────────────────────────────────────────────────
 
@@ -211,7 +219,15 @@ lint/fix: ## Auto-fix lint issues
 	@pnpm lint:fix
 
 # Compound targets
-ci:  test lint fmt/check  ## Run full CI pipeline
+certora: ## Check the formal-verification suite (no prover needed)
+	@for f in certora certora-oracle-model certora-summaries certora-steps certora-shares certora-modular certora-entry; do \
+		cargo clippy --locked -p market --features $$f --all-targets -- -D warnings || exit 1; \
+	done
+	@cargo clippy --locked -p chainlink_sep_40_adapter -p redstone_sep_40_adapter --features certora --all-targets -- -D warnings
+	@cargo test --locked -q -p market --features certora --lib certora_spec::i256_model
+	@python3 certora/scripts/check_artifacts.py
+
+ci:  test lint fmt/check certora  ## Run full CI pipeline
 pre-commit: test lint fmt  ## Pre-commit checks
 
 # ══════════════════════════════════════════════════════════════════════════════

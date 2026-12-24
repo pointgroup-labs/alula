@@ -11,8 +11,14 @@ crate-type = ["lib", "cdylib"]
 doctest = false
 
 [dependencies]
+cvlr = { workspace = true, optional = true }
+cvlr-macros = { workspace = true, optional = true }
 sep-40-oracle = { workspace = true }
 soroban-sdk = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
+
+[features]
+# Prover-only: mounts `certora/chainlink_sep_40_adapter/spec`. Never enabled in a shipped build.
+certora = ["cvlr", "cvlr-macros"]

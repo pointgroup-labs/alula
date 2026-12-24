@@ -296,7 +296,8 @@ pub trait Market {
 
     // Issues `cover bad debt` requests on every bad debt borrow position on the user's obligation to the Insurance Fund contract
     //
-    // Opens requests and socialises nothing; the write-off happens at settlement. While one is open,
+    // Writes off debts worth no more than `min_collateral_value_cents` at once. For the rest it opens
+    // requests and socialises nothing; the write-off happens at settlement. While one is open,
     // `withdraw`, `add_collateral` and `repay` are refused — blocking repay is deliberate, since
     // settlement recomputes the debt from the position's current `d_tokens`.
     //
@@ -439,7 +440,13 @@ impl Market for MarketContract {
         require_deployer(&e);
         require_admin(&e);
 
+        #[cfg(not(feature = "certora"))]
         e.deployer().update_current_contract(ContractExecutable::Wasm(new_wasm_hash));
+        #[cfg(feature = "certora")]
+        crate::certora_spec::external::update_current_contract(
+            &e,
+            ContractExecutable::Wasm(new_wasm_hash),
+        );
     }
 
     fn submit_requests_batch(
@@ -722,7 +729,8 @@ impl Market for MarketContract {
         require_deposits_on_market_allowed(&e)?;
         storage::extend_instance(&e);
 
-        process_deposit(&e, &user, &pool_address, amount, &referrer)?.execute_transfers(&e)
+        process_deposit(&e, &mut oracle::Prices::new(&e), &user, &pool_address, amount, &referrer)?
+            .execute_transfers(&e)
     }
 
     fn borrow(
@@ -749,7 +757,15 @@ impl Market for MarketContract {
         user.require_auth();
         storage::extend_instance(&e);
 
-        process_add_collateral(&e, &user, &pool_address, amount, &referrer)?.execute_transfers(&e)
+        process_add_collateral(
+            &e,
+            &mut oracle::Prices::new(&e),
+            &user,
+            &pool_address,
+            amount,
+            &referrer,
+        )?
+        .execute_transfers(&e)
     }
 
     fn remove_collateral(
@@ -921,12 +937,10 @@ impl Market for MarketContract {
         let mut pools_data = svec![&e];
 
         for pool_address in pool_addresses {
-            let pool = Pool::try_get(&e, &pool_address).map_err(|_| {
-                events::pool_is_unexpectedly_missing_in_storage(&e, &pool_address);
-
-                MCError::InternalError
-            })?;
-            pools_data.push_back(pool.get_pool_data(&e)?);
+            #[cfg(not(feature = "certora"))]
+            crate::misc::market_data_pass_body!(e, pool_address, pools_data);
+            #[cfg(feature = "certora")]
+            market_data_pass(&e, &pool_address, &mut pools_data)?;
         }
         let global_state = process_get_global_state(&e);
         let market_data = MarketData {
@@ -1031,7 +1045,12 @@ impl MarketContract {
         // The oracle address is written once, so this is the only chance to refuse a scale that would trap
         // every priced operation. A feed that does not answer *yet* is allowed: that is recoverable from
         // the feed's side, an over-scaled one is not.
-        if let Ok(Ok(decimals)) = sep_40_oracle::PriceFeedClient::new(&e, &oracle).try_decimals()
+        let feed = sep_40_oracle::PriceFeedClient::new(&e, &oracle);
+        #[cfg(not(feature = "certora"))]
+        let answer = feed.try_decimals();
+        #[cfg(feature = "certora")]
+        let answer = crate::certora_spec::external::try_decimals(&feed);
+        if let Ok(Ok(decimals)) = answer
             && decimals > MAX_ORACLE_PRICE_DECIMALS
         {
             return Err(MCError::OracleUnusableAtConstruction);
@@ -1146,5 +1165,15 @@ fn verify_market_params(params: &MarketInitParams) -> Result<(), MCError> {
         return Err(MCError::InvalidMarketConfigOrUpdate);
     }
 
+    Ok(())
+}
+
+#[cfg(any(feature = "certora", feature = "testutils"))]
+pub fn market_data_pass(
+    e: &Env,
+    pool_address: &Address,
+    pools_data: &mut Vec<PoolData>,
+) -> Result<(), MCError> {
+    crate::misc::market_data_pass_body!(e, pool_address, pools_data);
     Ok(())
 }

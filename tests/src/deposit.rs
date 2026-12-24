@@ -105,6 +105,53 @@ fn test_exceed_supply_limit() {
     );
 }
 
+/// Collateral sits outside `total_supply`, so the limit adds it back: deposits and collateral share one
+/// cap, whichever arrives first, and an oversized request fails on the cap rather than overflowing.
+#[test]
+fn test_the_supply_limit_bounds_deposits_and_collateral() {
+    const SUPPLY_LIMIT: i128 = 1_000;
+    const FIRST: i128 = 700;
+
+    let pool_config = PoolConfig {
+        health_config: PoolHealthConfig { supply_limit: SUPPLY_LIMIT, ..Default::default() },
+        ..Default::default()
+    };
+    let TestMarketFixture { contract_client, usdc_pool_address, gold_pool_address, users, .. } =
+        TestMarketFixture::new_with_pool_config(pool_config);
+    let lender = ObligationKey::new(users[0].clone());
+    let pledger = ObligationKey::new(users[1].clone());
+    let room = |pool: &Address| {
+        SUPPLY_LIMIT
+            - get_pool_total_supply(&contract_client, pool).unwrap()
+            - get_pool_total_collateral(&contract_client, pool)
+    };
+
+    contract_client.deposit(&lender, &usdc_pool_address, &FIRST, &None);
+    let left = room(&usdc_pool_address);
+    assert_eq!(
+        contract_client.try_add_collateral(&pledger, &usdc_pool_address, &(left + 1), &None),
+        Err(Ok(MCError::PoolSupplyLimitExceeded)),
+    );
+    contract_client.add_collateral(&pledger, &usdc_pool_address, &left, &None);
+
+    contract_client.add_collateral(&pledger, &gold_pool_address, &FIRST, &None);
+    let left = room(&gold_pool_address);
+    assert_eq!(
+        contract_client.try_deposit(&lender, &gold_pool_address, &(left + 1), &None),
+        Err(Ok(MCError::PoolSupplyLimitExceeded)),
+    );
+    contract_client.deposit(&lender, &gold_pool_address, &left, &None);
+
+    assert_eq!(
+        contract_client.try_deposit(&lender, &usdc_pool_address, &i128::MAX, &None),
+        Err(Ok(MCError::PoolSupplyLimitExceeded)),
+    );
+    assert_eq!(
+        contract_client.try_add_collateral(&pledger, &gold_pool_address, &i128::MAX, &None),
+        Err(Ok(MCError::PoolSupplyLimitExceeded)),
+    );
+}
+
 #[test]
 fn test_add_collateral() {
     let TestMarketFixture { contract_client, gold_pool_address, users, gold_token_client, .. } =

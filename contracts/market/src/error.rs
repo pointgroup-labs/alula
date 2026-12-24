@@ -55,6 +55,9 @@ pub enum MCError {
     NonPositiveOraclePrice = 502,
     // The oracle address is written once, so a market built on an over-scaled feed is unusable for good.
     OracleUnusableAtConstruction = 503,
+    // A feed whose decimals grew past 38 after construction.
+    OracleDecimalsUnsupported = 504,
+    TokenDecimalsUnsupported = 505,
 
     // Health factor and liquidation errors (600-699)
     InvalidLiquidationInputs = 600,
@@ -63,6 +66,7 @@ pub enum MCError {
     BadDebtCoverageCriterionIsNotMet = 603,
     AssetCannotBeUsedAsCollateral = 604,
     LiquidationExcessiveDemandedCollateral = 605,
+    LiquidationLeavesDust = 606,
 
     // Requests batching & swap errors (700-799)
     InvalidSwap = 701,

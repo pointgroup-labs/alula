@@ -101,7 +101,7 @@ pub struct MarketUpdate {
     pub queued_in_timestamp: u64,
 }
 
-#[contracttype]
+#[cfg_attr(not(feature = "certora"), contracttype)]
 pub enum DataKey {
     Name,
     Admin,
@@ -130,20 +130,69 @@ pub enum DataKey {
     FlashReserved(Address),
 }
 
+// The derived encoder carries every variant's symbol into each storage access; the prover's build
+// keys by tag and payload instead, which is equally injective. Unit keys still reach it from
+// `.rodata`, where a read the prover cannot resolve only adds paths.
+#[cfg(feature = "certora")]
+impl soroban_sdk::TryFromVal<Env, DataKey> for soroban_sdk::Val {
+    type Error = soroban_sdk::ConversionError;
+
+    fn try_from_val(e: &Env, key: &DataKey) -> Result<Self, Self::Error> {
+        use soroban_sdk::IntoVal;
+        Ok(match key {
+            DataKey::Name => 0u32.into_val(e),
+            DataKey::Admin => 1u32.into_val(e),
+            DataKey::Oracle => 2u32.into_val(e),
+            DataKey::Accrual => 3u32.into_val(e),
+            DataKey::IsOwned => 4u32.into_val(e),
+            DataKey::AllPools => 5u32.into_val(e),
+            DataKey::GlobalState => 6u32.into_val(e),
+            DataKey::DeployerHost => 7u32.into_val(e),
+            DataKey::MaxPositions => 8u32.into_val(e),
+            DataKey::MarketStatus => 9u32.into_val(e),
+            DataKey::FarmsContract => 10u32.into_val(e),
+            DataKey::QueuedPoolSet(pool) => (11u32, pool.clone()).into_val(e),
+            DataKey::Pool(pool) => (12u32, pool.clone()).into_val(e),
+            DataKey::InsuranceFund => 13u32.into_val(e),
+            DataKey::InsolvencyLtvBps => 14u32.into_val(e),
+            DataKey::EarnObligationSeed => 15u32.into_val(e),
+            DataKey::MinCollateralValueCents => 16u32.into_val(e),
+            DataKey::UpdateInQueuePeriod => 17u32.into_val(e),
+            DataKey::MarketConfigUpdate => 18u32.into_val(e),
+            DataKey::Obligation(key) => (19u32, key.user.clone(), key.seed.clone()).into_val(e),
+            DataKey::ProposedAdmin => 20u32.into_val(e),
+            DataKey::BadDebtLockDuration => 21u32.into_val(e),
+            DataKey::FlashReserved(pool) => (22u32, pool.clone()).into_val(e),
+        })
+    }
+}
+
 // -- TTL Bumpers --
+//
+// The prover skips them: a TTL changes no stored value, and each persistent extension follows a
+// read or write of its entry.
 
 // Instance bumper
 pub fn extend_instance(e: &Env) {
+    if cfg!(feature = "certora") {
+        return;
+    }
     e.storage().instance().extend_ttl(INSTANCE_THRESHOLD, INSTANCE_BUMP);
 }
 
 // Persistent individual resource bumper
 pub fn extend_individual(e: &Env, key: &DataKey) {
+    if cfg!(feature = "certora") {
+        return;
+    }
     e.storage().persistent().extend_ttl(key, INDIVIDUAL_THRESHOLD, INDIVIDUAL_BUMP);
 }
 
 // Persistent shared resource bumper
 pub fn extend_shared(e: &Env, key: &DataKey) {
+    if cfg!(feature = "certora") {
+        return;
+    }
     e.storage().persistent().extend_ttl(key, SHARED_THRESHOLD, SHARED_BUMP);
 }
 
@@ -223,10 +272,37 @@ pub fn get_insolvency_ltv_bps(e: &Env) -> i128 {
 
 // - MarketStatus -
 pub fn set_market_status(e: &Env, market_status: &MarketStatus) {
-    e.storage().instance().set(&DataKey::MarketStatus, &market_status)
+    #[cfg(not(feature = "certora"))]
+    e.storage().instance().set(&DataKey::MarketStatus, &market_status);
+    #[cfg(feature = "certora")]
+    e.storage().instance().set(&DataKey::MarketStatus, &status_index(market_status));
+}
+
+// The prover leaves `symbol_index_in_strs` unimplemented, so a stored enum decodes arbitrarily; its
+// build stores the index that `TryFrom<u32>` inverts.
+#[cfg(feature = "certora")]
+fn status_index(market_status: &MarketStatus) -> u32 {
+    match market_status {
+        MarketStatus::Active => 0,
+        MarketStatus::BorrowFrozen => 1,
+        MarketStatus::BorrowFrozenByAdmin => 2,
+        MarketStatus::DepositFrozen => 3,
+        MarketStatus::DepositFrozenByAdmin => 4,
+        MarketStatus::Frozen => 5,
+        MarketStatus::FrozenByAdmin => 6,
+    }
 }
 pub fn get_market_status(e: &Env) -> MarketStatus {
-    e.storage().instance().get(&DataKey::MarketStatus).expect("MarketStatus must be set")
+    #[cfg(not(feature = "certora"))]
+    return e.storage().instance().get(&DataKey::MarketStatus).expect("MarketStatus must be set");
+    #[cfg(feature = "certora")]
+    MarketStatus::try_from(
+        e.storage()
+            .instance()
+            .get::<_, u32>(&DataKey::MarketStatus)
+            .expect("MarketStatus must be set"),
+    )
+    .expect("MarketStatus must decode")
 }
 
 // - Admin -
@@ -319,6 +395,7 @@ pub fn register_pool(e: &Env, pool_address: &Address) -> u32 {
 
 // Sets a pool by its address
 // NB: Overwrites existing pool if it exists
+#[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::set_pool))]
 pub fn set_pool(e: &Env, pool_address: &Address, pool: &Pool) {
     let key = DataKey::Pool(pool_address.clone());
 
@@ -327,6 +404,7 @@ pub fn set_pool(e: &Env, pool_address: &Address, pool: &Pool) {
 }
 
 // Checks whether a pool with the given address exists
+#[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::pool_exists))]
 pub fn pool_exists(e: &Env, pool_address: &Address) -> bool {
     let key = DataKey::Pool(pool_address.clone());
     let res = e.storage().persistent().has(&key);
@@ -337,6 +415,9 @@ pub fn pool_exists(e: &Env, pool_address: &Address) -> bool {
 }
 
 // Gets a pool by its address
+#[cfg_attr(feature = "certora-entry", crate::summarized(crate::refusals::pool))]
+#[cfg_attr(feature = "certora-summaries", crate::summarized(crate::summaries::get_pool))]
+#[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::get_pool))]
 pub fn get_pool(e: &Env, pool_address: &Address) -> Option<Pool> {
     let key = DataKey::Pool(pool_address.clone());
     let res = e.storage().persistent().get(&key);
@@ -347,6 +428,10 @@ pub fn get_pool(e: &Env, pool_address: &Address) -> Option<Pool> {
 }
 
 // Queues in a pool set
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_admin::queue_in_pool_set)
+)]
 pub fn queue_in_pool_set(
     e: &Env,
     pool_address: &Address,
@@ -367,6 +452,10 @@ pub fn queue_in_pool_set(
 
 // Rewrites a queued set's config in place, so that applying a ripe set cannot undo a write made outside
 // the timelock. `queued_in_timestamp` is preserved: a patch must not restart the delay.
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_admin::patch_queued_pool_set)
+)]
 pub fn patch_queued_pool_set(
     e: &Env,
     pool_address: &Address,
@@ -385,6 +474,10 @@ pub fn patch_queued_pool_set(
 }
 
 // Removes a queued pool set from the queue
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_admin::remove_queued_pool_set)
+)]
 pub fn remove_queued_pool_set(e: &Env, pool_address: &Address) -> Result<(), MCError> {
     let key = DataKey::QueuedPoolSet(pool_address.clone());
 
@@ -397,6 +490,10 @@ pub fn remove_queued_pool_set(e: &Env, pool_address: &Address) -> Result<(), MCE
 }
 
 // Gets a queued pool set from the storage
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_admin::get_queued_pool_set)
+)]
 pub fn get_queued_pool_set(e: &Env, pool_address: &Address) -> Option<QueuedPoolSet> {
     let config_update = e.storage().persistent().get(&DataKey::QueuedPoolSet(pool_address.clone()));
     if config_update.is_some() {
@@ -449,6 +546,7 @@ pub fn get_market_config_update(e: &Env) -> Option<MarketUpdate> {
 // ---- Obligation ----
 
 // Sets an obligation by its key
+#[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::set_obligation))]
 pub fn set_obligation(e: &Env, obligation_key: &ObligationKey, obligation: &Obligation) {
     let key = DataKey::Obligation(obligation_key.clone());
     e.storage().persistent().set(&key, obligation);
@@ -456,6 +554,7 @@ pub fn set_obligation(e: &Env, obligation_key: &ObligationKey, obligation: &Obli
 }
 
 // Gets an obligation by its key, if it exists
+#[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::get_obligation))]
 pub fn get_obligation(e: &Env, obligation_key: &ObligationKey) -> Option<Obligation> {
     let key = DataKey::Obligation(obligation_key.clone());
     let res = e.storage().persistent().get(&key);
@@ -466,6 +565,7 @@ pub fn get_obligation(e: &Env, obligation_key: &ObligationKey) -> Option<Obligat
 }
 
 // Removes an obligation from the contract storage by its key
+#[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::remove_obligation))]
 pub fn remove_obligation(e: &Env, obligation_key: &ObligationKey) {
     e.storage().persistent().remove(&DataKey::Obligation(obligation_key.clone()));
 }

@@ -1,3 +1,4 @@
 [advisories]
 # crypto-bigint timing issues reach only the native soroban-env-host used by tests, not the wasm contracts.
-ignore = ["RUSTSEC-2026-0387"]
+# curve25519-dalek 4.x comes from the SDK's ed25519-dalek 2.x and reaches only that same test host; the fix is in 5.x.
+ignore = ["RUSTSEC-2026-0387", "RUSTSEC-2026-0620"]

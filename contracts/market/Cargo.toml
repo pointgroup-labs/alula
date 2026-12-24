@@ -10,19 +10,39 @@ crate-type = ["lib", "cdylib"]
 doctest = true
 
 [dependencies]
+certora-summary = { workspace = true, optional = true }
+cvlr = { workspace = true, optional = true }
+cvlr-macros = { workspace = true, optional = true }
 enum_dispatch = { workspace = true }
 farms-interface = { workspace = true }
 insurance-fund-interface = { workspace = true }
 moderc3156 = { workspace = true }
 proxy-swap-interface = { workspace = true }
 sep-40-oracle = { workspace = true }
+soroban-env-common = { workspace = true, optional = true }
 soroban-fixed-point-math = { workspace = true }
 soroban-sdk = { workspace = true }
 
 [dev-dependencies]
+# Native stand-ins for the prover's hooks, so a `certora` build links in tests.
+cvlr = { workspace = true, features = ["rt"] }
 sep-40-oracle = { workspace = true, features = ["testutils"] }
 soroban-sdk = { workspace = true, features = ["testutils"] }
 
 [features]
 deploy = []
 testutils = ["soroban-sdk/testutils"]
+# Prover-only, never enabled in a shipped build: `certora` mounts `certora/market/spec`.
+certora = ["certora-summary", "cvlr", "cvlr-macros", "soroban-env-common"]
+# The uncached oracle `decimals()` read, modeled.
+certora-oracle-model = ["certora"]
+# Pass-through functions replaced by summaries, each checked against its original.
+certora-summaries = ["certora"]
+# Money processors as refusals, for rules that read only the authorization record.
+certora-entry = ["certora"]
+# Pool and obligation storage as a record of the run; accrual, valuation and health steps as summaries.
+certora-steps = ["certora"]
+# The steps build with the four share conversions as steps of their own.
+certora-shares = ["certora-steps"]
+# The shares build with whole money operations as summaries of their originals.
+certora-modular = ["certora-shares"]

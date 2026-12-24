@@ -1,0 +1,98 @@
+diff --git a/lib/Shared/src/main/kotlin/config/Config.kt b/lib/Shared/src/main/kotlin/config/Config.kt
+index 203f0654..b2676727 100644
+--- a/lib/Shared/src/main/kotlin/config/Config.kt
++++ b/lib/Shared/src/main/kotlin/config/Config.kt
+@@ -3478,6 +3478,15 @@ object Config {
+         override fun get() = if (isDefault()) { Smt.BackendStrategy.get() } else { super.get() }
+     }
+ 
++    val SanityPreciseBitwiseOps: ConfigType.BooleanCmdLine = object : ConfigType.BooleanCmdLine(
++        false,
++        Option(
++            "sanityPreciseBitwiseOps",
++            true,
++            "Solve rule sanity checks with precise bitwise operations (bit-vector solvers only), as -smt_preciseBitwiseOps does for the whole run [default: false]"
++        )
++    ), TransformationAgnosticConfig {}
++
+     val SanityUseNIA: ConfigType.BooleanCmdLine = object : ConfigType.BooleanCmdLine(
+         Smt.UseNIA.default,
+         Option(
+@@ -3486,7 +3495,7 @@ object Config {
+             "Include NIA solvers in the race for rule sanity checks [default: value of --${Smt.UseNIA.option.realOpt()}]"
+         )
+     ), TransformationAgnosticConfig {
+-        override fun get() = if (isDefault()) { Smt.UseNIA.get() } else { super.get() }
++        override fun get() = if (isDefault()) { Smt.UseNIA.get() && !SanityPreciseBitwiseOps.get() } else { super.get() }
+     }
+ 
+     val SanityUseLIA: ConfigType.CmdLine<UseLIAEnum> = object : ConfigType.CmdLine<UseLIAEnum>(
+@@ -3498,7 +3507,11 @@ object Config {
+             "Include LIA solvers in the race for rule sanity checks [default: value of --${Smt.UseLIA.option.realOpt()}]"
+         )
+     ), TransformationAgnosticConfig {
+-        override fun get() = if (isDefault()) { Smt.UseLIA.get() } else { super.get() }
++        override fun get() = when {
++            !isDefault() -> super.get()
++            SanityPreciseBitwiseOps.get() -> UseLIAEnum.NONE
++            else -> Smt.UseLIA.get()
++        }
+     }
+ 
+     /**
+diff --git a/lib/Shared/src/main/kotlin/config/LocalSettings.kt b/lib/Shared/src/main/kotlin/config/LocalSettings.kt
+index 0d625603..ac6eeefb 100644
+--- a/lib/Shared/src/main/kotlin/config/LocalSettings.kt
++++ b/lib/Shared/src/main/kotlin/config/LocalSettings.kt
+@@ -48,6 +48,7 @@ data class LocalSettings(
+     val solverProgramChoice: SolverChoice = SolverChoice(Config.SolverProgramChoice.get().toList()),
+     val nonLinearArithmetic: Boolean = Config.Smt.UseNIA.get(),
+     val useLIA: UseLIAEnum = Config.Smt.UseLIA.get(),
++    val useBV: Boolean = Config.Smt.UseBV.get(),
+     val overrideSolvers: Boolean = Config.Smt.OverrideSolvers.get(),
+     val parallelSplittingInitialDepth: Int = Config.ParallelSplittingInitialDepth.get(),
+     val backendStrategy: BackendStrategyEnum = Config.Smt.BackendStrategy.get()
+diff --git a/src/main/kotlin/verifier/LExpVcCheckerConfig.kt b/src/main/kotlin/verifier/LExpVcCheckerConfig.kt
+index 7bf4b15b..b7d85592 100644
+--- a/src/main/kotlin/verifier/LExpVcCheckerConfig.kt
++++ b/src/main/kotlin/verifier/LExpVcCheckerConfig.kt
+@@ -475,6 +475,9 @@ data class LExpVcCheckerConfig(
+                 parallelSplitterNIASolvers = localSettings.parallelSplitterNIASolvers,
+                 useNIA = localSettings.nonLinearArithmetic,
+                 useLIA = localSettings.useLIA,
++                useBV = localSettings.useBV,
++                adaptiveUseBitVectorTheory = localSettings.useBV,
++                niaIsImprecise = localSettings.useBV,
+                 backendStrategy = localSettings.backendStrategy
+             )
+         }
+diff --git a/src/main/kotlin/verifier/TACVerifier.kt b/src/main/kotlin/verifier/TACVerifier.kt
+index 7f922484..d96cfc03 100644
+--- a/src/main/kotlin/verifier/TACVerifier.kt
++++ b/src/main/kotlin/verifier/TACVerifier.kt
+@@ -151,6 +151,7 @@ class TACVerifier private constructor(
+             backendStrategy = Config.SanityBackendStrategy.get(),
+             nonLinearArithmetic = Config.SanityUseNIA.get(),
+             useLIA = Config.SanityUseLIA.get(),
++            useBV = base.useBV || Config.SanityPreciseBitwiseOps.get(),
+         )
+     }
+ 
+@@ -545,7 +546,7 @@ class TACVerifier private constructor(
+                     null
+                 )
+             }
+-            if (Config.Smt.UseBV.get()) {
++            if (localSettings.useBV) {
+                 logger.warn { "Parallel Splitter does not support bitvector theory." }
+             } else {
+                 val sm = SplitManager(scene, tacProgram, rootTacProgramMetadata, rule, localSettings, splitsConfigManager)
+@@ -575,7 +576,7 @@ class TACVerifier private constructor(
+         }
+ 
+         if (Config.OldParallelSplitting.get()) {
+-            if (Config.Smt.UseBV.get()) {
++            if (localSettings.useBV) {
+                 logger.warn {
+                     "Old parallel Splitter (-oldSplitParallel) does not support bitvector theory. " +
+                         "Running default solving approach instead."

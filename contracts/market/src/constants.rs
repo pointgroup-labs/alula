@@ -134,6 +134,7 @@ pub const MAX_ORACLE_PRICE_AGE_SECONDS: u64 = 6 * SECONDS_PER_MINUTE;
 
 // Above this, `i128::pow(10, decimals)` overflows and the host traps instead of returning an error.
 pub const MAX_ORACLE_PRICE_DECIMALS: u32 = 38;
+pub const MAX_TOKEN_DECIMALS: u32 = 38;
 
 // ---- MISC ----
 
