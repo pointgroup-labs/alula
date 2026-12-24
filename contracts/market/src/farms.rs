@@ -3,6 +3,7 @@
 //! Handles cross-contract calls to the Farms contract for updating user stakes
 //! when their positions change (deposit, withdraw, borrow, repay, liquidate).
 
+#[cfg(not(feature = "certora"))]
 use farms_interface::FarmsClient;
 use soroban_sdk::{Address, BytesN, Env, Vec};
 
@@ -25,6 +26,10 @@ pub enum FarmKind {
 /// No-op if no farm is configured for the pool/kind
 /// Supply farms pay on j-tokens; debt farms on d-tokens, except debt under a bad-debt request, which no
 /// longer earns.
+#[cfg_attr(
+    any(feature = "certora-summaries", feature = "certora-steps"),
+    certora_summary::summarized(crate::processor_steps::farm_stake)
+)]
 fn farm_stake(obligation: &Obligation, pool_address: &Address, kind: FarmKind) -> i128 {
     match kind {
         FarmKind::Supply => {
@@ -66,10 +71,16 @@ pub fn refresh_pool_farm_stake(
 
     // Fallible on purpose: a refusing farm would otherwise abort every deposit and withdraw on the
     // pool, trapping lenders' funds. A stale stake traps nothing.
-    if FarmsClient::new(e, farms_contract)
+    #[cfg(not(feature = "certora"))]
+    let refused = FarmsClient::new(e, farms_contract)
         .try_set_stake_delegated(&obligation_key.into(), farm_id, &stake)
-        .is_err()
-    {
+        .is_err();
+    #[cfg(feature = "certora")]
+    let refused = {
+        let _ = farms_contract;
+        crate::certora_spec::external::stake_push_refused()
+    };
+    if refused {
         events::farm_stake_push_failed(
             e,
             pool.pool_address.clone(),

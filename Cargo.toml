@@ -1,12 +1,16 @@
 [workspace]
 resolver = "3"
-members = ["contracts/*", "libs/*", "tests", "tests/fuzz"]
+members = ["certora/summary-macro", "contracts/*", "libs/*", "tests", "tests/fuzz"]
+exclude = ["certora/vendor"]
 
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
+certora-summary = { path = "certora/summary-macro" }
+cvlr = { git = "https://github.com/Certora/cvlr.git", branch = "0.6.1-soroban-changes", default-features = false }
+cvlr-macros = { git = "https://github.com/Certora/cvlr.git", branch = "0.6.1-soroban-changes" }
 enum_dispatch = "0.3.13"
 farms-interface = { path = "libs/farms-interface" }
 insurance-fund-interface = { path = "libs/insurance-fund-interface" }
@@ -14,6 +18,7 @@ market = { path = "contracts/market" }
 moderc3156 = { path = "libs/moderc3156" }
 proxy-swap-interface = { path = "libs/proxy-swap-interface" }
 sep-40-oracle = { path = "libs/sep-40-oracle" }
+soroban-env-common = "^29.0.0"
 soroban-fixed-point-math = "^1.5.0"
 soroban-sdk = "^29.0.0"
 

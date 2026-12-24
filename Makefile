@@ -45,7 +45,7 @@ N := \033[0m
 
 .DEFAULT_GOAL := help
 .SILENT: help
-.PHONY: all build test clean help
+.PHONY: all build test clean help certora
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Helpers
@@ -219,7 +219,15 @@ lint/fix: ## Auto-fix lint issues
 	@pnpm lint:fix
 
 # Compound targets
-ci:  test lint fmt/check  ## Run full CI pipeline
+certora: ## Check the formal-verification suite (no prover needed)
+	@for f in certora certora-oracle-model certora-summaries certora-steps certora-shares certora-modular certora-entry; do \
+		cargo clippy --locked -p market --features $$f --all-targets -- -D warnings || exit 1; \
+	done
+	@cargo clippy --locked -p chainlink_sep_40_adapter -p redstone_sep_40_adapter --features certora --all-targets -- -D warnings
+	@cargo test --locked -q -p market --features certora --lib certora_spec::i256_model
+	@python3 certora/scripts/check_artifacts.py
+
+ci:  test lint fmt/check certora  ## Run full CI pipeline
 pre-commit: test lint fmt  ## Pre-commit checks
 
 # ══════════════════════════════════════════════════════════════════════════════

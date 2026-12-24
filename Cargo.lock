@@ -276,6 +276,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "certora-summary"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -296,6 +305,8 @@ dependencies = [
 name = "chainlink_sep_40_adapter"
 version = "1.2.0"
 dependencies = [
+ "cvlr",
+ "cvlr-macros",
  "sep-40-oracle",
  "soroban-sdk",
 ]
@@ -426,6 +437,128 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "cvlr"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "cvlr-asserts",
+ "cvlr-decimal",
+ "cvlr-derive",
+ "cvlr-early-panic",
+ "cvlr-fixed",
+ "cvlr-hook",
+ "cvlr-log",
+ "cvlr-macros",
+ "cvlr-mathint",
+ "cvlr-nondet",
+ "cvlr-spec",
+]
+
+[[package]]
+name = "cvlr-asserts"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+
+[[package]]
+name = "cvlr-decimal"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "cvlr-asserts",
+ "cvlr-log",
+ "cvlr-mathint",
+ "cvlr-nondet",
+]
+
+[[package]]
+name = "cvlr-derive"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "cvlr-early-panic"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "cvlr-fixed"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "cvlr-asserts",
+ "cvlr-log",
+ "cvlr-mathint",
+ "cvlr-nondet",
+]
+
+[[package]]
+name = "cvlr-hook"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "cvlr-log"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "cvlr-mathint",
+]
+
+[[package]]
+name = "cvlr-macros"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "darling 0.20.11",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "cvlr-mathint"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "cvlr-asserts",
+ "cvlr-nondet",
+]
+
+[[package]]
+name = "cvlr-nondet"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "cvlr-asserts",
+]
+
+[[package]]
+name = "cvlr-spec"
+version = "0.6.1"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+dependencies = [
+ "cvlr-asserts",
+ "cvlr-log",
+ "cvlr-macros",
+ "cvlr-mathint",
+ "cvlr-nondet",
 ]
 
 [[package]]
@@ -1082,12 +1215,16 @@ dependencies = [
 name = "market"
 version = "1.2.0"
 dependencies = [
+ "certora-summary",
+ "cvlr",
+ "cvlr-macros",
  "enum_dispatch",
  "farms-interface",
  "insurance-fund-interface",
  "moderc3156",
  "proxy-swap-interface",
  "sep-40-oracle",
+ "soroban-env-common",
  "soroban-fixed-point-math",
  "soroban-sdk",
 ]
@@ -1296,6 +1433,8 @@ dependencies = [
 name = "redstone_sep_40_adapter"
 version = "1.2.0"
 dependencies = [
+ "cvlr",
+ "cvlr-macros",
  "sep-40-oracle",
  "soroban-sdk",
 ]

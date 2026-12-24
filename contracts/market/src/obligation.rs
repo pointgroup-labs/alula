@@ -1,12 +1,12 @@
 use farms_interface::Delegatee;
-use soroban_fixed_point_math::{FixedPoint, SorobanFixedPoint};
-use soroban_sdk::{Address, Bytes, BytesN, Env, I256, Map, contracttype};
+use soroban_fixed_point_math::FixedPoint;
+use soroban_sdk::{Address, Bytes, BytesN, Env, Map, contracttype};
 
 use crate::{
     constants::*,
     error::MCError,
     events,
-    math_utils::MathUtils,
+    math_utils::{self, MathUtils},
     oracle::{self, Prices},
     pool::{Pool, PoolFeeConfig},
     storage,
@@ -63,6 +63,350 @@ pub struct Obligation {
     // pub last_update: u64,
     // // Market value of deposits
     // pub borrowed_value: i128,
+}
+
+// Each `*_body` macro here expands in place in its shipped function, keeping that code unchanged,
+// and in a standalone fn that a prover build summarizes.
+macro_rules! liquidation_gate_body {
+    (
+        $this:expr,
+        $e:ident,
+        $prices:ident,
+        $borrow_pool:ident,
+        $collateral_pool:ident,
+        $is_solvent:ident,
+        $max_liquidation_incentive_bps:ident,
+        $liquidation_close_factor_bps:ident,
+        $min_collateral_value_threshold:ident,
+        $obligation_debt_value:ident,
+        $obligation_collateral_value:ident
+    ) => {
+        let (
+            obligation_debt_value_w_liability_factors,
+            (obligation_collateral_value_w_close_ltvs, positions_with_non_zero_close_ltv_count),
+        ) = (
+            $this.compute_debt_value_scaled_w_liability_factors($e, $prices)?,
+            $this.compute_collateral_value_scaled_w_close_ltvs($e, $prices)?,
+        );
+
+        let min_collateral_value_requirement = compute_min_collateral_threshold_scaled($e)?
+            .checked_mul(positions_with_non_zero_close_ltv_count as i128)
+            .map_over_or_underflow()?;
+        let obligation_collateral_value_w_close_ltvs = obligation_collateral_value_w_close_ltvs
+            .saturating_sub(min_collateral_value_requirement);
+
+        if obligation_debt_value_w_liability_factors <= obligation_collateral_value_w_close_ltvs {
+            return Err(MCError::ObligationIsHealthy);
+        }
+
+        let ($obligation_debt_value, $obligation_collateral_value) =
+            ($this.compute_debt_value($e, $prices)?, $this.compute_collateral_value($e, $prices)?);
+        let unparameterized_ltv_bps = $obligation_debt_value
+            .fixed_div_ceil($obligation_collateral_value, BPS_FACTOR)
+            .map_over_or_underflow()?;
+        let ($max_liquidation_incentive_bps, $liquidation_close_factor_bps) = (
+            $borrow_pool
+                .config
+                .health_config
+                .max_liquidation_incentive_bps
+                .min($collateral_pool.config.health_config.max_liquidation_incentive_bps),
+            $borrow_pool.config.health_config.liquidation_close_factor_bps,
+        );
+
+        let (insolvency_ltv_bps, $min_collateral_value_threshold) =
+            (storage::get_insolvency_ltv_bps($e), compute_min_collateral_threshold_scaled($e)?);
+        let $is_solvent = unparameterized_ltv_bps < insolvency_ltv_bps;
+    };
+}
+
+macro_rules! liquidation_seizure_body {
+    (
+        $e:ident,
+        $prices:ident,
+        $borrow_pool:ident,
+        $collateral_pool:ident,
+        $is_solvent:ident,
+        $max_liquidation_incentive_bps:ident,
+        $liquidation_close_factor_bps:ident,
+        $min_collateral_value_threshold:ident,
+        $obligation_debt_value:ident,
+        $obligation_collateral_value:ident,
+        $liquidated_amount:expr,
+        $position_debt:ident,
+        $liquidated_value:ident,
+        $position_collateral_sum:ident,
+        $collateral_to_sell_to_liquidator:ident,
+        $is_all_collateral_drained:ident
+    ) => {
+        // Aave v3: no close factor while either position is worth less than twice the floor.
+        let is_small_position = {
+            let small_position_value =
+                $min_collateral_value_threshold.checked_mul(2).map_over_or_underflow()?;
+
+            oracle::get_asset_value_floor(
+                $e,
+                $prices,
+                $position_collateral_sum,
+                &$collateral_pool.token_address,
+                $collateral_pool.token_decimals,
+            )? < small_position_value
+                || oracle::get_asset_value_ceil(
+                    $e,
+                    $prices,
+                    $position_debt,
+                    &$borrow_pool.token_address,
+                    $borrow_pool.token_decimals,
+                )? < small_position_value
+        };
+
+        // -- Count max possible redeemed collateral with liquidation incentive --
+
+        let redeemed_collateral_amount_with_max_incentive = {
+            let collateral_amount = oracle::get_asset_amount_floor(
+                $e,
+                $prices,
+                $liquidated_value,
+                &$collateral_pool.token_address,
+                $collateral_pool.token_decimals,
+            )?;
+
+            collateral_amount
+                .fixed_mul_floor(
+                    BPS_FACTOR
+                        .checked_add($max_liquidation_incentive_bps)
+                        .map_over_or_underflow()?,
+                    BPS_FACTOR,
+                )
+                .map_over_or_underflow()?
+        };
+
+        let $collateral_to_sell_to_liquidator = if $is_solvent && !is_small_position {
+            // -- LTV-improving scenario --
+
+            // Check if the liquidation doesn't exceed the close factor
+            let liquidated_borrow_bps = $liquidated_amount
+                .fixed_div_ceil($position_debt, BPS_FACTOR)
+                .map_over_or_underflow()?;
+            if liquidated_borrow_bps > $liquidation_close_factor_bps {
+                return Err(MCError::InvalidLiquidationInputs);
+            }
+
+            let max_ltv_improving_collateral_seized = {
+                // Count the maximum amount of sold collateral that improves LTV:
+                // ----
+                // (old_debt_value / old_collateral_value) > (old_debt_value - debt_value_repaid) / (old_collateral_value - collateral_value_lost),
+                // , implies:
+                // collateral_value_lost < (old_collateral_value / old_debt_value) * debt_value_repaid
+                // ----
+                // must hold for the position to become healthier
+                //
+                // NB: health_factor_sc9 = collateral/debt (scaled by SCALAR_9), i.e. the
+                // reciprocal of LTV. A value > SCALAR_9 means the position is overcollateralized.
+                let health_factor_sc9 = $obligation_collateral_value
+                    .fixed_div_floor($obligation_debt_value, SCALAR_9)
+                    .map_over_or_underflow()?;
+
+                let max_collateral_received_value = $liquidated_value
+                    .fixed_mul_floor(health_factor_sc9, SCALAR_9)
+                    .map_over_or_underflow()?;
+
+                // Take 99.9% to guarantee LTV improvement
+                let strict_max_collateral_received_value = max_collateral_received_value
+                    .fixed_mul_floor(999, 1000)
+                    .map_over_or_underflow()?;
+
+                oracle::get_asset_amount_floor(
+                    $e,
+                    $prices,
+                    strict_max_collateral_received_value,
+                    &$collateral_pool.token_address,
+                    $collateral_pool.token_decimals,
+                )?
+            };
+
+            $position_collateral_sum
+                .min(max_ltv_improving_collateral_seized)
+                .min(redeemed_collateral_amount_with_max_incentive)
+        } else {
+            // -- Insolvency or small-position scenario - no close factor: the position can go to liquidators whole,
+            // which decreases the amount of `bad debt` in the market --
+
+            $position_collateral_sum.min(redeemed_collateral_amount_with_max_incentive)
+        };
+
+        // In the small-position regime a repay worth more than the collateral position buys it whole; the rest is refunded.
+        if is_small_position && $collateral_to_sell_to_liquidator == $position_collateral_sum {
+            let whole_position_value = oracle::get_asset_value_ceil(
+                $e,
+                $prices,
+                $position_collateral_sum,
+                &$collateral_pool.token_address,
+                $collateral_pool.token_decimals,
+            )?
+            .fixed_div_ceil(
+                BPS_FACTOR.checked_add($max_liquidation_incentive_bps).map_over_or_underflow()?,
+                BPS_FACTOR,
+            )
+            .map_over_or_underflow()?;
+            let whole_position_repay = oracle::get_asset_amount_ceil(
+                $e,
+                $prices,
+                whole_position_value,
+                &$borrow_pool.token_address,
+                $borrow_pool.token_decimals,
+            )?;
+
+            $liquidated_amount = $liquidated_amount.min(whole_position_repay);
+        }
+
+        let collateral_left = $position_collateral_sum - $collateral_to_sell_to_liquidator; // safe
+        let debt_left = $position_debt - $liquidated_amount; // safe
+
+        // Aave v3's dust rule: clear the debt or the collateral, or leave both worth at least the floor.
+        if collateral_left.is_positive() && debt_left.is_positive() {
+            let collateral_value_left = oracle::get_asset_value_floor(
+                $e,
+                $prices,
+                collateral_left,
+                &$collateral_pool.token_address,
+                $collateral_pool.token_decimals,
+            )?;
+            let debt_value_left = oracle::get_asset_value_ceil(
+                $e,
+                $prices,
+                debt_left,
+                &$borrow_pool.token_address,
+                $borrow_pool.token_decimals,
+            )?;
+
+            if collateral_value_left < $min_collateral_value_threshold
+                || debt_value_left < $min_collateral_value_threshold
+            {
+                return Err(MCError::LiquidationLeavesDust);
+            }
+        }
+
+        // With a zero floor nothing is dust, so a sold-out position keeps its sub-unit share remainder.
+        let $is_all_collateral_drained =
+            collateral_left == 0 && $min_collateral_value_threshold.is_positive();
+    };
+}
+
+macro_rules! liquidation_position_update_body {
+    (
+        $e:ident,
+        $borrow_pool:ident,
+        $collateral_pool:ident,
+        $deposit_position:ident,
+        $borrow_position:ident,
+        $collateral_to_sell_to_liquidator:ident,
+        $is_all_collateral_drained:ident,
+        $demanded_collateral_amount:ident,
+        $liquidated_amount:ident,
+        $position_debt:ident,
+        $plain_collateral_seized:ident,
+        $j_tokens_seized:ident,
+        $tokens_from_j_tokens_seized:ident,
+        $d_tokens_to_burn:ident
+    ) => {
+        if $collateral_to_sell_to_liquidator < $demanded_collateral_amount {
+            return Err(MCError::LiquidationExcessiveDemandedCollateral);
+        }
+
+        let is_plain_collateral_sufficient =
+            $deposit_position.collateral >= $collateral_to_sell_to_liquidator;
+
+        // -- Adjust Deposit Position --
+
+        let $tokens_from_j_tokens_seized = if is_plain_collateral_sufficient {
+            0
+        } else {
+            $collateral_to_sell_to_liquidator - $deposit_position.collateral
+        };
+
+        // Distribute liquidator incentive between plain collateral and received `jTokens`
+        let ($plain_collateral_seized, $j_tokens_seized) = if is_plain_collateral_sufficient {
+            ($collateral_to_sell_to_liquidator, 0)
+        } else {
+            let j_tokens = if $is_all_collateral_drained {
+                // Complete collateral liquidation
+                $deposit_position.j_tokens
+            } else {
+                $collateral_pool
+                    .compute_j_tokens_from_tokens_ceil($tokens_from_j_tokens_seized)?
+                    .min($deposit_position.j_tokens)
+            };
+
+            ($deposit_position.collateral, j_tokens)
+        };
+
+        if $j_tokens_seized.is_positive() {
+            let new_j_tokens = $deposit_position.j_tokens - $j_tokens_seized; // safe
+            let new_originally_deposited = Pool::compute_tokens_from_shares_floor(
+                $e,
+                new_j_tokens,
+                $collateral_pool.total_j_tokens,
+                $collateral_pool.total_supply()?,
+            )?;
+
+            $deposit_position.set_originally_deposited($e, new_originally_deposited)?;
+        }
+
+        $deposit_position
+            .adjust_collateral($e, $plain_collateral_seized.checked_neg().map_over_or_underflow()?)?;
+        $deposit_position
+            .adjust_j_tokens($e, $j_tokens_seized.checked_neg().map_over_or_underflow()?)?;
+
+        // -- Adjust Borrow Position --
+
+        let is_all_debt_liquidated = $liquidated_amount == $position_debt;
+
+        let ($d_tokens_to_burn, new_originally_borrowed) = if is_all_debt_liquidated {
+            // All gone
+            ($borrow_position.d_tokens, 0)
+        } else {
+            let d_tokens_to_burn =
+                $borrow_pool.compute_d_tokens_from_tokens_floor($liquidated_amount)?;
+            let unpaid_interest = $position_debt
+                .checked_sub($borrow_position.originally_borrowed)
+                .map_over_or_underflow()?;
+
+            if unpaid_interest.is_negative() {
+                events::computed_interest_is_negative(
+                    $e,
+                    &$borrow_pool.pool_address,
+                    $borrow_position.d_tokens,
+                    $position_debt,
+                    unpaid_interest,
+                );
+            }
+
+            let new_originally_borrowed = if $liquidated_amount > unpaid_interest {
+                let new_total_d_tokens = $borrow_pool.total_d_tokens - d_tokens_to_burn; // safe
+                let new_total_borrowed = $borrow_pool.total_borrowed - $liquidated_amount; // safe
+                let new_d_tokens = $borrow_position.d_tokens - d_tokens_to_burn; // safe
+
+                Pool::compute_tokens_from_shares_ceil(
+                    $e,
+                    new_d_tokens,
+                    new_total_d_tokens,
+                    new_total_borrowed,
+                )?
+            } else {
+                $borrow_position.originally_borrowed
+            };
+
+            (d_tokens_to_burn, new_originally_borrowed)
+        };
+
+        if $d_tokens_to_burn <= 0 {
+            return Err(MCError::NonPositiveSharesAmount);
+        }
+
+        $borrow_position
+            .adjust_d_tokens($e, $d_tokens_to_burn.checked_neg().map_over_or_underflow()?)?;
+        $borrow_position.set_originally_borrowed($e, new_originally_borrowed)?;
+    };
 }
 
 impl Obligation {
@@ -153,6 +497,14 @@ impl Obligation {
         storage::get_obligation(e, obligation_key).ok_or(MCError::ObligationDoesNotExist)
     }
 
+    #[inline(always)]
+    pub fn get_or_new(e: &Env, obligation_key: &ObligationKey) -> Self {
+        #[cfg(not(feature = "certora-steps"))]
+        return Self::try_get(e, obligation_key).unwrap_or(Self::new(e));
+        #[cfg(feature = "certora-steps")]
+        return Self::try_get(e, obligation_key).unwrap_or_else(|_| Self::new(e));
+    }
+
     // Removes obligation from the contract's storage
     //
     // # WARNING
@@ -166,6 +518,10 @@ impl Obligation {
     // # WARNING
     // Modifies the obligation's pools storage data.
     // Also, accruing interest on an obligation should precede pool retrieval
+    #[cfg_attr(
+        feature = "certora-steps",
+        crate::summarized(crate::steps::obligation_accrue_interest)
+    )]
     pub fn accrue_interest(&self, e: &Env) -> Result<(), MCError> {
         for borrow_pool_address in self.borrows.keys() {
             accrue_interest_on_pool(e, &borrow_pool_address)?;
@@ -226,6 +582,10 @@ impl Obligation {
     }
 
     // Liquidation prices every deposit of a borrower, so an unpriceable one would block it.
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::certora_spec::modular_pricing::require_priced_if_borrowing)
+    )]
     pub fn require_priced_if_borrowing(
         &self,
         e: &Env,
@@ -243,6 +603,7 @@ impl Obligation {
 
     // Computes the current collateral assets summed value(deposit shares + plain collateral) per
     // obligation with floor rounding
+    #[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::collateral_value))]
     pub fn compute_collateral_value(&self, e: &Env, prices: &mut Prices) -> Result<i128, MCError> {
         let mut value_sum = 0i128;
         for (pool_address, deposit_position) in self.deposits.iter() {
@@ -301,6 +662,7 @@ impl Obligation {
     // Computes the maximum healthy amount of the token that can be additionally added to the debt
     // or removed from the collateral, scaled with the corresponding coefficient(`open_ltv_bps` for removed collateral
     // or `liability_factor_bps` for added borrow)
+    #[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::health_limit))]
     fn compute_max_health_factor_decreasing_amount(
         &self,
         e: &Env,
@@ -340,16 +702,16 @@ impl Obligation {
             // amount = (borrow_backing_value_left * 10^decimals * BPS_FACTOR) / (asset_price * scalar_bps)
             // ----
 
-            let target_value = I256::from_i128(e, borrow_backing_value_left);
-            let decimals_multiplier = I256::from_i128(e, 10_i128.pow(pool.token_decimals));
-            let bps_factor = I256::from_i128(e, BPS_FACTOR);
+            let target_value = math_utils::i256(e, borrow_backing_value_left);
+            let decimals_multiplier = math_utils::i256(e, math_utils::pow10(pool.token_decimals));
+            let bps_factor = math_utils::i256(e, BPS_FACTOR);
             let numerator = target_value.mul(&decimals_multiplier).mul(&bps_factor);
 
-            let asset_price = I256::from_i128(e, asset_price);
-            let scalar_bps = I256::from_i128(e, scalar_bps);
+            let asset_price = math_utils::i256(e, asset_price);
+            let scalar_bps = math_utils::i256(e, scalar_bps);
             let denominator = asset_price.mul(&scalar_bps);
 
-            numerator.div(&denominator).to_i128().map_over_or_underflow()?
+            math_utils::narrow(e, &numerator.div(&denominator)).map_over_or_underflow()?
         };
 
         Ok(max_amount)
@@ -357,6 +719,10 @@ impl Obligation {
 
     // Computes the current debt assets summed value per
     // obligation, scaling each value with the appropriate `liability_factor_bps` value
+    #[cfg_attr(
+        feature = "certora-steps",
+        crate::summarized(crate::steps::debt_value_w_liability_factors)
+    )]
     fn compute_debt_value_scaled_w_liability_factors(
         &self,
         e: &Env,
@@ -387,6 +753,7 @@ impl Obligation {
 
     // Computes the current debt assets summed value per
     // obligation
+    #[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::debt_value))]
     pub fn compute_debt_value(&self, e: &Env, prices: &mut Prices) -> Result<i128, MCError> {
         let mut value_sum = 0_i128;
 
@@ -414,6 +781,10 @@ impl Obligation {
     // Computes the current collateral assets summed value(deposit shares + plain collateral) per
     // obligation, scaling each value with the appropriate `close_ltv_bps` value.
     // As a second value, it returns the amount of open positions that are used as collateral that can back up borrows
+    #[cfg_attr(
+        feature = "certora-steps",
+        crate::summarized(crate::steps::collateral_value_w_close_ltvs)
+    )]
     fn compute_collateral_value_scaled_w_close_ltvs(
         &self,
         e: &Env,
@@ -449,6 +820,10 @@ impl Obligation {
     // Computes the current collateral assets summed value(deposit shares + plain collateral) per
     // obligation, scaling each value with the appropriate `open_ltv_bps` value.
     // As a second value, it returns the amount of open positions that are used as collateral that can back up borrows
+    #[cfg_attr(
+        feature = "certora-steps",
+        crate::summarized(crate::steps::collateral_value_w_open_ltvs)
+    )]
     fn compute_collateral_value_scaled_w_open_ltvs(
         &self,
         e: &Env,
@@ -482,6 +857,10 @@ impl Obligation {
 
     // Computes obligation's collateral pool's asset total(collateral + deposit) value scaled
     // with provided `scalar_bps` value
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::certora_spec::modular_views::pool_collateral_value_scaled)
+    )]
     fn compute_pool_collateral_value_scaled(
         e: &Env,
         prices: &mut Prices,
@@ -499,6 +878,10 @@ impl Obligation {
 
     // Computes obligation's debt pool's asset value scaled
     // with provided `scalar_bps` value
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::certora_spec::modular_views::pool_debt_value_scaled)
+    )]
     fn compute_pool_debt_value_scaled(
         e: &Env,
         prices: &mut Prices,
@@ -512,6 +895,10 @@ impl Obligation {
         Self::compute_asset_value_scaled_ceil(e, prices, debt, pool, scalar_bps)
     }
 
+    #[cfg_attr(
+        feature = "certora-steps",
+        crate::summarized(crate::steps::asset_value_scaled_floor)
+    )]
     fn compute_asset_value_scaled_floor(
         e: &Env,
         prices: &mut Prices,
@@ -519,18 +906,19 @@ impl Obligation {
         pool: &Pool,
         scalar_bps: i128,
     ) -> Result<i128, MCError> {
-        let price = I256::from_i128(e, oracle::get_asset_price(e, prices, &pool.token_address)?);
-        let amount = I256::from_i128(e, amount);
+        let price = math_utils::i256(e, oracle::get_asset_price(e, prices, &pool.token_address)?);
+        let amount = math_utils::i256(e, amount);
 
         let numerator = amount.mul(&price);
-        let denominator = I256::from_i128(e, 10_i128.pow(pool.token_decimals));
+        let denominator = math_utils::i256(e, math_utils::pow10(pool.token_decimals));
 
-        let value = numerator.div(&denominator).to_i128().map_over_or_underflow()?;
+        let value = math_utils::narrow(e, &numerator.div(&denominator)).map_over_or_underflow()?;
         let value_scaled = value.fixed_mul_floor(scalar_bps, BPS_FACTOR).map_over_or_underflow()?;
 
         Ok(value_scaled)
     }
 
+    #[cfg_attr(feature = "certora-steps", crate::summarized(crate::steps::asset_value_scaled_ceil))]
     fn compute_asset_value_scaled_ceil(
         e: &Env,
         prices: &mut Prices,
@@ -538,16 +926,17 @@ impl Obligation {
         pool: &Pool,
         scalar_bps: i128,
     ) -> Result<i128, MCError> {
-        let price = I256::from_i128(e, oracle::get_asset_price(e, prices, &pool.token_address)?);
-        let amount = I256::from_i128(e, amount);
+        let price = math_utils::i256(e, oracle::get_asset_price(e, prices, &pool.token_address)?);
+        let amount = math_utils::i256(e, amount);
 
         let numerator = amount.mul(&price);
-        let denominator = I256::from_i128(e, 10_i128.pow(pool.token_decimals));
+        let denominator = math_utils::i256(e, math_utils::pow10(pool.token_decimals));
 
-        let value = numerator
-            .fixed_div_ceil(e, &denominator, &I256::from_i128(e, 1))
-            .to_i128()
-            .map_over_or_underflow()?;
+        let value = math_utils::narrow(
+            e,
+            &math_utils::i256_fixed_div_ceil(e, &numerator, &denominator, &math_utils::i256(e, 1)),
+        )
+        .map_over_or_underflow()?;
         let value_scaled = value.fixed_mul_ceil(scalar_bps, BPS_FACTOR).map_over_or_underflow()?;
 
         Ok(value_scaled)
@@ -595,6 +984,10 @@ impl Obligation {
     }
 
     // Borrows assets on an obligation
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::processor_steps::obligation_borrow)
+    )]
     pub fn borrow(
         &mut self,
         e: &Env,
@@ -975,6 +1368,121 @@ impl Obligation {
         })
     }
 
+    #[cfg(feature = "certora-modular")]
+    #[crate::summarized(crate::certora_spec::modular_risk::liquidation_gate)]
+    pub fn liquidation_gate(
+        &self,
+        e: &Env,
+        prices: &mut Prices,
+        borrow_pool: &Pool,
+        collateral_pool: &Pool,
+    ) -> Result<(bool, i128, i128, i128, i128, i128), MCError> {
+        liquidation_gate_body!(
+            self,
+            e,
+            prices,
+            borrow_pool,
+            collateral_pool,
+            is_solvent,
+            max_liquidation_incentive_bps,
+            liquidation_close_factor_bps,
+            min_collateral_value_threshold,
+            obligation_debt_value,
+            obligation_collateral_value
+        );
+        Ok((
+            is_solvent,
+            max_liquidation_incentive_bps,
+            liquidation_close_factor_bps,
+            min_collateral_value_threshold,
+            obligation_debt_value,
+            obligation_collateral_value,
+        ))
+    }
+
+    #[cfg(feature = "certora-modular")]
+    #[allow(clippy::too_many_arguments)]
+    #[crate::summarized(crate::certora_spec::modular_risk::liquidation_seizure)]
+    pub fn liquidation_seizure(
+        e: &Env,
+        prices: &mut Prices,
+        borrow_pool: &Pool,
+        collateral_pool: &Pool,
+        is_solvent: bool,
+        max_liquidation_incentive_bps: i128,
+        liquidation_close_factor_bps: i128,
+        min_collateral_value_threshold: i128,
+        obligation_debt_value: i128,
+        obligation_collateral_value: i128,
+        liquidated_amount: &mut i128,
+        position_debt: i128,
+        liquidated_value: i128,
+        position_collateral_sum: i128,
+    ) -> Result<(i128, bool), MCError> {
+        liquidation_seizure_body!(
+            e,
+            prices,
+            borrow_pool,
+            collateral_pool,
+            is_solvent,
+            max_liquidation_incentive_bps,
+            liquidation_close_factor_bps,
+            min_collateral_value_threshold,
+            obligation_debt_value,
+            obligation_collateral_value,
+            *liquidated_amount,
+            position_debt,
+            liquidated_value,
+            position_collateral_sum,
+            collateral_to_sell_to_liquidator,
+            is_all_collateral_drained
+        );
+        Ok((collateral_to_sell_to_liquidator, is_all_collateral_drained))
+    }
+
+    #[cfg(feature = "certora-modular")]
+    #[allow(clippy::too_many_arguments)]
+    #[crate::summarized(crate::certora_spec::modular_liquidation::liquidation_position_update)]
+    pub fn liquidation_position_update(
+        e: &Env,
+        borrow_pool: &Pool,
+        collateral_pool: &Pool,
+        deposit_position: &mut DepositPosition,
+        borrow_position: &mut BorrowPosition,
+        collateral_to_sell_to_liquidator: i128,
+        is_all_collateral_drained: bool,
+        demanded_collateral_amount: i128,
+        liquidated_amount: i128,
+        position_debt: i128,
+    ) -> Result<(i128, i128, i128, i128), MCError> {
+        liquidation_position_update_body!(
+            e,
+            borrow_pool,
+            collateral_pool,
+            deposit_position,
+            borrow_position,
+            collateral_to_sell_to_liquidator,
+            is_all_collateral_drained,
+            demanded_collateral_amount,
+            liquidated_amount,
+            position_debt,
+            plain_collateral_seized,
+            j_tokens_seized,
+            tokens_from_j_tokens_seized,
+            d_tokens_to_burn
+        );
+        Ok((
+            plain_collateral_seized,
+            j_tokens_seized,
+            tokens_from_j_tokens_seized,
+            d_tokens_to_burn,
+        ))
+    }
+
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::certora_spec::modular_liquidation::liquidate)
+    )]
     pub fn liquidate(
         &mut self,
         e: &Env,
@@ -993,41 +1501,29 @@ impl Obligation {
                 .ok_or(MCError::BorrowPositionDoesNotExist)?,
         );
 
+        #[cfg(not(feature = "certora-modular"))]
+        liquidation_gate_body!(
+            self,
+            e,
+            prices,
+            borrow_pool,
+            collateral_pool,
+            is_solvent,
+            max_liquidation_incentive_bps,
+            liquidation_close_factor_bps,
+            min_collateral_value_threshold,
+            obligation_debt_value,
+            obligation_collateral_value
+        );
+        #[cfg(feature = "certora-modular")]
         let (
-            obligation_debt_value_w_liability_factors,
-            (obligation_collateral_value_w_close_ltvs, positions_with_non_zero_close_ltv_count),
-        ) = (
-            self.compute_debt_value_scaled_w_liability_factors(e, prices)?,
-            self.compute_collateral_value_scaled_w_close_ltvs(e, prices)?,
-        );
-
-        let min_collateral_value_requirement = compute_min_collateral_threshold_scaled(e)?
-            .checked_mul(positions_with_non_zero_close_ltv_count as i128)
-            .map_over_or_underflow()?;
-        let obligation_collateral_value_w_close_ltvs = obligation_collateral_value_w_close_ltvs
-            .saturating_sub(min_collateral_value_requirement);
-
-        if obligation_debt_value_w_liability_factors <= obligation_collateral_value_w_close_ltvs {
-            return Err(MCError::ObligationIsHealthy);
-        }
-
-        let (obligation_debt_value, obligation_collateral_value) =
-            (self.compute_debt_value(e, prices)?, self.compute_collateral_value(e, prices)?);
-        let unparameterized_ltv_bps = obligation_debt_value
-            .fixed_div_ceil(obligation_collateral_value, BPS_FACTOR)
-            .map_over_or_underflow()?;
-        let (max_liquidation_incentive_bps, liquidation_close_factor_bps) = (
-            borrow_pool
-                .config
-                .health_config
-                .max_liquidation_incentive_bps
-                .min(collateral_pool.config.health_config.max_liquidation_incentive_bps),
-            borrow_pool.config.health_config.liquidation_close_factor_bps,
-        );
-
-        let (insolvency_ltv_bps, min_collateral_value_threshold) =
-            (storage::get_insolvency_ltv_bps(e), compute_min_collateral_threshold_scaled(e)?);
-        let is_solvent = unparameterized_ltv_bps < insolvency_ltv_bps;
+            is_solvent,
+            max_liquidation_incentive_bps,
+            liquidation_close_factor_bps,
+            min_collateral_value_threshold,
+            obligation_debt_value,
+            obligation_collateral_value,
+        ) = self.liquidation_gate(e, prices, borrow_pool, collateral_pool)?;
 
         let position_debt =
             borrow_pool.compute_tokens_from_d_tokens_ceil(e, borrow_position.d_tokens)?;
@@ -1047,255 +1543,79 @@ impl Obligation {
             .checked_add(position_collateral_tokens_from_j_tokens)
             .map_over_or_underflow()?;
 
-        // Aave v3: no close factor while either position is worth less than twice the floor.
-        let is_small_position = {
-            let small_position_value =
-                min_collateral_value_threshold.checked_mul(2).map_over_or_underflow()?;
-
-            oracle::get_asset_value_floor(
+        #[cfg(not(feature = "certora-modular"))]
+        liquidation_seizure_body!(
+            e,
+            prices,
+            borrow_pool,
+            collateral_pool,
+            is_solvent,
+            max_liquidation_incentive_bps,
+            liquidation_close_factor_bps,
+            min_collateral_value_threshold,
+            obligation_debt_value,
+            obligation_collateral_value,
+            liquidated_amount,
+            position_debt,
+            liquidated_value,
+            position_collateral_sum,
+            collateral_to_sell_to_liquidator,
+            is_all_collateral_drained
+        );
+        #[cfg(feature = "certora-modular")]
+        let (collateral_to_sell_to_liquidator, is_all_collateral_drained) =
+            Self::liquidation_seizure(
                 e,
                 prices,
-                position_collateral_sum,
-                &collateral_pool.token_address,
-                collateral_pool.token_decimals,
-            )? < small_position_value
-                || oracle::get_asset_value_ceil(
-                    e,
-                    prices,
-                    position_debt,
-                    &borrow_pool.token_address,
-                    borrow_pool.token_decimals,
-                )? < small_position_value
-        };
-
-        // -- Count max possible redeemed collateral with liquidation incentive --
-
-        let redeemed_collateral_amount_with_max_incentive = {
-            let collateral_amount = oracle::get_asset_amount_floor(
-                e,
-                prices,
+                borrow_pool,
+                collateral_pool,
+                is_solvent,
+                max_liquidation_incentive_bps,
+                liquidation_close_factor_bps,
+                min_collateral_value_threshold,
+                obligation_debt_value,
+                obligation_collateral_value,
+                &mut liquidated_amount,
+                position_debt,
                 liquidated_value,
-                &collateral_pool.token_address,
-                collateral_pool.token_decimals,
-            )?;
-
-            collateral_amount
-                .fixed_mul_floor(
-                    BPS_FACTOR
-                        .checked_add(max_liquidation_incentive_bps)
-                        .map_over_or_underflow()?,
-                    BPS_FACTOR,
-                )
-                .map_over_or_underflow()?
-        };
-
-        let collateral_to_sell_to_liquidator = if is_solvent && !is_small_position {
-            // -- LTV-improving scenario --
-
-            // Check if the liquidation doesn't exceed the close factor
-            let liquidated_borrow_bps = liquidated_amount
-                .fixed_div_ceil(position_debt, BPS_FACTOR)
-                .map_over_or_underflow()?;
-            if liquidated_borrow_bps > liquidation_close_factor_bps {
-                return Err(MCError::InvalidLiquidationInputs);
-            }
-
-            let max_ltv_improving_collateral_seized = {
-                // Count the maximum amount of sold collateral that improves LTV:
-                // ----
-                // (old_debt_value / old_collateral_value) > (old_debt_value - debt_value_repaid) / (old_collateral_value - collateral_value_lost),
-                // , implies:
-                // collateral_value_lost < (old_collateral_value / old_debt_value) * debt_value_repaid
-                // ----
-                // must hold for the position to become healthier
-                //
-                // NB: health_factor_sc9 = collateral/debt (scaled by SCALAR_9), i.e. the
-                // reciprocal of LTV. A value > SCALAR_9 means the position is overcollateralized.
-                let health_factor_sc9 = obligation_collateral_value
-                    .fixed_div_floor(obligation_debt_value, SCALAR_9)
-                    .map_over_or_underflow()?;
-
-                let max_collateral_received_value = liquidated_value
-                    .fixed_mul_floor(health_factor_sc9, SCALAR_9)
-                    .map_over_or_underflow()?;
-
-                // Take 99.9% to guarantee LTV improvement
-                let strict_max_collateral_received_value = max_collateral_received_value
-                    .fixed_mul_floor(999, 1000)
-                    .map_over_or_underflow()?;
-
-                oracle::get_asset_amount_floor(
-                    e,
-                    prices,
-                    strict_max_collateral_received_value,
-                    &collateral_pool.token_address,
-                    collateral_pool.token_decimals,
-                )?
-            };
-
-            position_collateral_sum
-                .min(max_ltv_improving_collateral_seized)
-                .min(redeemed_collateral_amount_with_max_incentive)
-        } else {
-            // -- Insolvency or small-position scenario - no close factor: the position can go to liquidators whole,
-            // which decreases the amount of `bad debt` in the market --
-
-            position_collateral_sum.min(redeemed_collateral_amount_with_max_incentive)
-        };
-
-        // In the small-position regime a repay worth more than the collateral position buys it whole; the rest is refunded.
-        if is_small_position && collateral_to_sell_to_liquidator == position_collateral_sum {
-            let whole_position_value = oracle::get_asset_value_ceil(
-                e,
-                prices,
                 position_collateral_sum,
-                &collateral_pool.token_address,
-                collateral_pool.token_decimals,
-            )?
-            .fixed_div_ceil(
-                BPS_FACTOR.checked_add(max_liquidation_incentive_bps).map_over_or_underflow()?,
-                BPS_FACTOR,
-            )
-            .map_over_or_underflow()?;
-            let whole_position_repay = oracle::get_asset_amount_ceil(
-                e,
-                prices,
-                whole_position_value,
-                &borrow_pool.token_address,
-                borrow_pool.token_decimals,
             )?;
 
-            liquidated_amount = liquidated_amount.min(whole_position_repay);
-        }
-
-        let collateral_left = position_collateral_sum - collateral_to_sell_to_liquidator; // safe
-        let debt_left = position_debt - liquidated_amount; // safe
-
-        // Aave v3's dust rule: clear the debt or the collateral, or leave both worth at least the floor.
-        if collateral_left.is_positive() && debt_left.is_positive() {
-            let collateral_value_left = oracle::get_asset_value_floor(
-                e,
-                prices,
-                collateral_left,
-                &collateral_pool.token_address,
-                collateral_pool.token_decimals,
-            )?;
-            let debt_value_left = oracle::get_asset_value_ceil(
-                e,
-                prices,
-                debt_left,
-                &borrow_pool.token_address,
-                borrow_pool.token_decimals,
-            )?;
-
-            if collateral_value_left < min_collateral_value_threshold
-                || debt_value_left < min_collateral_value_threshold
-            {
-                return Err(MCError::LiquidationLeavesDust);
-            }
-        }
-
-        // With a zero floor nothing is dust, so a sold-out position keeps its sub-unit share remainder.
-        let is_all_collateral_drained =
-            collateral_left == 0 && min_collateral_value_threshold.is_positive();
-
-        if collateral_to_sell_to_liquidator < demanded_collateral_amount {
-            return Err(MCError::LiquidationExcessiveDemandedCollateral);
-        }
-
-        let is_plain_collateral_sufficient =
-            deposit_position.collateral >= collateral_to_sell_to_liquidator;
-
-        // -- Adjust Deposit Position --
-
-        let tokens_from_j_tokens_seized = if is_plain_collateral_sufficient {
-            0
-        } else {
-            collateral_to_sell_to_liquidator - deposit_position.collateral
-        };
-
-        // Distribute liquidator incentive between plain collateral and received `jTokens`
-        let (plain_collateral_seized, j_tokens_seized) = if is_plain_collateral_sufficient {
-            (collateral_to_sell_to_liquidator, 0)
-        } else {
-            let j_tokens = if is_all_collateral_drained {
-                // Complete collateral liquidation
-                deposit_position.j_tokens
-            } else {
-                collateral_pool
-                    .compute_j_tokens_from_tokens_ceil(tokens_from_j_tokens_seized)?
-                    .min(deposit_position.j_tokens)
-            };
-
-            (deposit_position.collateral, j_tokens)
-        };
-
-        if j_tokens_seized.is_positive() {
-            let new_j_tokens = deposit_position.j_tokens - j_tokens_seized; // safe
-            let new_originally_deposited = Pool::compute_tokens_from_shares_floor(
-                e,
-                new_j_tokens,
-                collateral_pool.total_j_tokens,
-                collateral_pool.total_supply()?,
-            )?;
-
-            deposit_position.set_originally_deposited(e, new_originally_deposited)?;
-        }
-
-        deposit_position
-            .adjust_collateral(e, plain_collateral_seized.checked_neg().map_over_or_underflow()?)?;
-        deposit_position
-            .adjust_j_tokens(e, j_tokens_seized.checked_neg().map_over_or_underflow()?)?;
-
-        // -- Adjust Borrow Position --
-
-        let is_all_debt_liquidated = liquidated_amount == position_debt;
-
-        let (d_tokens_to_burn, new_originally_borrowed) = if is_all_debt_liquidated {
-            // All gone
-            (borrow_position.d_tokens, 0)
-        } else {
-            let d_tokens_to_burn =
-                borrow_pool.compute_d_tokens_from_tokens_floor(liquidated_amount)?;
-            let unpaid_interest = position_debt
-                .checked_sub(borrow_position.originally_borrowed)
-                .map_over_or_underflow()?;
-
-            if unpaid_interest.is_negative() {
-                events::computed_interest_is_negative(
-                    e,
-                    &borrow_pool.pool_address,
-                    borrow_position.d_tokens,
-                    position_debt,
-                    unpaid_interest,
-                );
-            }
-
-            let new_originally_borrowed = if liquidated_amount > unpaid_interest {
-                let new_total_d_tokens = borrow_pool.total_d_tokens - d_tokens_to_burn; // safe
-                let new_total_borrowed = borrow_pool.total_borrowed - liquidated_amount; // safe
-                let new_d_tokens = borrow_position.d_tokens - d_tokens_to_burn; // safe
-
-                Pool::compute_tokens_from_shares_ceil(
-                    e,
-                    new_d_tokens,
-                    new_total_d_tokens,
-                    new_total_borrowed,
-                )?
-            } else {
-                borrow_position.originally_borrowed
-            };
-
-            (d_tokens_to_burn, new_originally_borrowed)
-        };
-
-        if d_tokens_to_burn <= 0 {
-            return Err(MCError::NonPositiveSharesAmount);
-        }
-
-        borrow_position
-            .adjust_d_tokens(e, d_tokens_to_burn.checked_neg().map_over_or_underflow()?)?;
-        borrow_position.set_originally_borrowed(e, new_originally_borrowed)?;
+        #[cfg(not(feature = "certora-modular"))]
+        liquidation_position_update_body!(
+            e,
+            borrow_pool,
+            collateral_pool,
+            deposit_position,
+            borrow_position,
+            collateral_to_sell_to_liquidator,
+            is_all_collateral_drained,
+            demanded_collateral_amount,
+            liquidated_amount,
+            position_debt,
+            plain_collateral_seized,
+            j_tokens_seized,
+            tokens_from_j_tokens_seized,
+            d_tokens_to_burn
+        );
+        #[cfg(feature = "certora-modular")]
+        let (
+            plain_collateral_seized,
+            j_tokens_seized,
+            tokens_from_j_tokens_seized,
+            d_tokens_to_burn,
+        ) = Self::liquidation_position_update(
+            e,
+            borrow_pool,
+            collateral_pool,
+            &mut deposit_position,
+            &mut borrow_position,
+            collateral_to_sell_to_liquidator,
+            is_all_collateral_drained,
+            demanded_collateral_amount,
+            liquidated_amount,
+            position_debt,
+        )?;
 
         if deposit_position.is_empty() {
             self.try_remove_deposit_position(e, &collateral_pool.pool_address)?;
@@ -1345,6 +1665,10 @@ impl Obligation {
         Ok(())
     }
 
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::certora_spec::modular_cover::require_no_liquidatable_collateral)
+    )]
     pub fn require_no_liquidatable_collateral_exists(
         &self,
         e: &Env,
@@ -1382,6 +1706,10 @@ impl Obligation {
 
     // Debt that the seizable (positive close-LTV) collateral covers is left to liquidation. A debt whose price
     // cannot be read still qualifies, so a feed outage cannot keep it from the fund.
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::certora_spec::modular_cover::require_insolvent)
+    )]
     pub fn require_insolvent(&self, e: &Env, prices: &mut Prices) -> Result<(), MCError> {
         let Ok(debt_value) = self.compute_debt_value(e, prices) else {
             return Ok(());
@@ -1577,7 +1905,7 @@ fn adjust_obligation_field(
 //
 // # WARNING
 // Modifies the contract's storage
-fn accrue_interest_on_pool(e: &Env, pool_address: &Address) -> Result<(), MCError> {
+pub fn accrue_interest_on_pool(e: &Env, pool_address: &Address) -> Result<(), MCError> {
     let mut pool = storage::get_pool(e, pool_address).ok_or(MCError::PoolDoesNotExist)?;
 
     pool.accrue_interest(e)?;
@@ -1587,6 +1915,7 @@ fn accrue_interest_on_pool(e: &Env, pool_address: &Address) -> Result<(), MCErro
 }
 
 // Computes the operation's one-time fees
+#[cfg_attr(feature = "certora-modular", crate::summarized(crate::processor_steps::operation_fees))]
 pub fn compute_operation_fees(
     original_amount: i128,
     fee_bps: u32,
@@ -1619,6 +1948,10 @@ pub fn compute_operation_fees(
 
 // Computes additional withdraw scarcity fee(in basis) points that is charged when pool's utilization ratio
 // exceeds utilization ratio limit. E.g., (2% of origination fee + 4.5% of scarcity fee, etc.)
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_money::withdraw_scarcity_fee_bps)
+)]
 fn compute_withdraw_scarcity_fee_bps(
     e: &Env,
     pool: &Pool,
@@ -1711,6 +2044,42 @@ fn compute_withdraw_scarcity_fee_bps(
     } else {
         Ok(0)
     }
+}
+
+#[cfg(any(feature = "testutils", feature = "certora-modular"))]
+pub fn original_operation_fees(
+    original_amount: i128,
+    fee_bps: u32,
+    referrer: &Option<Address>,
+    pool_fee_config: &PoolFeeConfig,
+) -> Result<OperationFees, MCError> {
+    #[cfg(feature = "certora-modular")]
+    return compute_operation_fees_unsummarized(
+        original_amount,
+        fee_bps,
+        referrer,
+        pool_fee_config,
+    );
+    #[cfg(not(feature = "certora-modular"))]
+    return compute_operation_fees(original_amount, fee_bps, referrer, pool_fee_config);
+}
+
+#[cfg(any(feature = "testutils", feature = "certora-modular"))]
+pub fn original_withdraw_scarcity_fee_bps(
+    e: &Env,
+    pool: &Pool,
+    deposit_decrease: i128,
+    deposit_position: &DepositPosition,
+) -> Result<u32, MCError> {
+    #[cfg(feature = "certora-modular")]
+    return compute_withdraw_scarcity_fee_bps_unsummarized(
+        e,
+        pool,
+        deposit_decrease,
+        deposit_position,
+    );
+    #[cfg(not(feature = "certora-modular"))]
+    return compute_withdraw_scarcity_fee_bps(e, pool, deposit_decrease, deposit_position);
 }
 
 #[contracttype]
@@ -1806,12 +2175,16 @@ pub struct LiquidationResult {
     pub tokens_from_j_tokens_seized: i128,
 }
 
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_cover::min_collateral_threshold)
+)]
 pub fn compute_min_collateral_threshold_scaled(e: &Env) -> Result<i128, MCError> {
     let min_collat_cents = storage::get_min_collateral_value_cents(e);
 
     let oracle_decimals = oracle::get_oracle_price_decimals(e);
     let total_scale =
-        10_i128.checked_pow(oracle_decimals).ok_or(MCError::OracleDecimalsUnsupported)?;
+        math_utils::checked_pow10(oracle_decimals).ok_or(MCError::OracleDecimalsUnsupported)?;
 
     let threshold = min_collat_cents
         .checked_mul(total_scale)
@@ -1820,6 +2193,83 @@ pub fn compute_min_collateral_threshold_scaled(e: &Env) -> Result<i128, MCError>
         .map_over_or_underflow()?;
 
     Ok(threshold)
+}
+
+#[cfg(any(feature = "testutils", feature = "certora-steps"))]
+impl Obligation {
+    pub fn original_asset_value_scaled_floor(
+        e: &Env,
+        prices: &mut Prices,
+        amount: i128,
+        pool: &Pool,
+        scalar_bps: i128,
+    ) -> Result<i128, MCError> {
+        #[cfg(feature = "certora-steps")]
+        return Self::compute_asset_value_scaled_floor_unsummarized(
+            e, prices, amount, pool, scalar_bps,
+        );
+        #[cfg(not(feature = "certora-steps"))]
+        return Self::compute_asset_value_scaled_floor(e, prices, amount, pool, scalar_bps);
+    }
+
+    pub fn original_asset_value_scaled_ceil(
+        e: &Env,
+        prices: &mut Prices,
+        amount: i128,
+        pool: &Pool,
+        scalar_bps: i128,
+    ) -> Result<i128, MCError> {
+        #[cfg(feature = "certora-steps")]
+        return Self::compute_asset_value_scaled_ceil_unsummarized(
+            e, prices, amount, pool, scalar_bps,
+        );
+        #[cfg(not(feature = "certora-steps"))]
+        return Self::compute_asset_value_scaled_ceil(e, prices, amount, pool, scalar_bps);
+    }
+
+    pub fn original_health_limit(
+        &self,
+        e: &Env,
+        prices: &mut Prices,
+        pool: &Pool,
+        scalar_bps: i128,
+    ) -> Result<i128, MCError> {
+        #[cfg(feature = "certora-steps")]
+        return self
+            .compute_max_health_factor_decreasing_amount_unsummarized(e, prices, pool, scalar_bps);
+        #[cfg(not(feature = "certora-steps"))]
+        return self.compute_max_health_factor_decreasing_amount(e, prices, pool, scalar_bps);
+    }
+
+    pub fn collateral_term(
+        e: &Env,
+        prices: &mut Prices,
+        pool: &Pool,
+        position: &DepositPosition,
+        scalar_bps: i128,
+    ) -> Result<i128, MCError> {
+        #[cfg(feature = "certora-modular")]
+        return Self::compute_pool_collateral_value_scaled_unsummarized(
+            e, prices, pool, position, scalar_bps,
+        );
+        #[cfg(not(feature = "certora-modular"))]
+        return Self::compute_pool_collateral_value_scaled(e, prices, pool, position, scalar_bps);
+    }
+
+    pub fn debt_term(
+        e: &Env,
+        prices: &mut Prices,
+        pool: &Pool,
+        position: &BorrowPosition,
+        scalar_bps: i128,
+    ) -> Result<i128, MCError> {
+        #[cfg(feature = "certora-modular")]
+        return Self::compute_pool_debt_value_scaled_unsummarized(
+            e, prices, pool, position, scalar_bps,
+        );
+        #[cfg(not(feature = "certora-modular"))]
+        return Self::compute_pool_debt_value_scaled(e, prices, pool, position, scalar_bps);
+    }
 }
 
 #[cfg(test)]

@@ -2,8 +2,13 @@ use soroban_fixed_point_math::FixedPoint;
 use soroban_sdk::{Env, I256, contracttype};
 
 use crate::{
-    accrual::Accrual, constants::*, error::MCError, events, interest_rate_model::InterestRate,
-    math_utils::MathUtils, pool::Pool,
+    accrual::Accrual,
+    constants::*,
+    error::MCError,
+    events,
+    interest_rate_model::InterestRate,
+    math_utils::{self, MathUtils},
+    pool::Pool,
 };
 
 // Compound interest rates represented in basis points
@@ -14,9 +19,29 @@ pub struct AnnualPercentageYields {
     pub supply_bps: u32,
 }
 
+// Expanded in place in the shipped function, keeping its code unchanged, and in a standalone fn
+// that a prover build summarizes.
+macro_rules! apy_bps_closure {
+    ($accrual_model:expr, $e:ident) => {
+        |apr_bps: i128| -> Result<u32, MCError> {
+            // Past this APR a year's compounding no longer fits `u32` bps, and well past it the year's
+            // exponentiation itself overflows; one stressed pool would otherwise fail `get_market_data`.
+            if apr_bps >= APY_SATURATING_APR_BPS {
+                return Ok(u32::MAX);
+            }
+            let multiplier = $accrual_model.compute_multiplier($e, apr_bps, SECONDS_IN_YEAR)?;
+            multiplier_to_percentage_increase(multiplier)
+        }
+    };
+}
+
 impl Pool {
     // Accrues interest on the pool's total borrowed amount based
     // on the time elapsed since the last accrual
+    #[cfg_attr(
+        any(feature = "certora-summaries", feature = "certora-steps"),
+        certora_summary::summarized(crate::certora_spec::summaries::pool_accrue_interest)
+    )]
     pub fn accrue_interest(&mut self, e: &Env) -> Result<(), MCError> {
         let current_timestamp = e.ledger().timestamp();
         if current_timestamp < self.last_accrual_timestamp {
@@ -47,28 +72,11 @@ impl Pool {
         let accrual_multiplier: i128 =
             self.config.accrual_model.compute_multiplier(e, current_borrow_apr, seconds_passed)?;
 
-        let new_total_borrowed = {
-            // Use I256 to avoid overflow when total_borrowed * accrual_multiplier exceeds
-            // i128::MAX before the division by SCALED_FIXED_POINT_DENOMINATOR.
-            let a = I256::from_i128(e, self.total_borrowed);
-            let b = I256::from_i128(e, accrual_multiplier);
-            let denom = I256::from_i128(e, SCALED_FIXED_POINT_DENOMINATOR);
-            let product = a.mul(&b);
-            let remainder = product.rem_euclid(&denom);
-            let zero = I256::from_i32(e, 0);
-            let result_i256 = if remainder == zero {
-                product.div(&denom)
-            } else {
-                product.div(&denom).add(&I256::from_i32(e, 1))
-            };
-
-            result_i256.to_i128().map_over_or_underflow()?
-        };
+        let new_total_borrowed = compound_debt(e, self.total_borrowed, accrual_multiplier)?;
         let accrued =
             new_total_borrowed.checked_sub(self.total_borrowed).map_over_or_underflow()?;
-        let take_rate_accrual_part = accrued
-            .fixed_mul_floor(self.config.fee_config.take_rate_bps as i128, BPS_FACTOR)
-            .map_over_or_underflow()?;
+        let take_rate_accrual_part =
+            take_rate_share(accrued, self.config.fee_config.take_rate_bps)?;
 
         let new_take_rate_fees_sum =
             self.take_rate_fees_sum.checked_add(take_rate_accrual_part).map_over_or_underflow()?;
@@ -77,11 +85,11 @@ impl Pool {
         self.take_rate_fees_sum = new_take_rate_fees_sum;
 
         self.borrow_apr_bps = current_borrow_apr;
-        self.supply_apr_bps = current_borrow_apr
-            .fixed_mul_floor(utilization_ratio_bps, BPS_FACTOR)
-            .map_over_or_underflow()?
-            .fixed_mul_floor(BPS_FACTOR - self.config.fee_config.take_rate_bps as i128, BPS_FACTOR)
-            .map_over_or_underflow()?;
+        self.supply_apr_bps = supply_apr(
+            current_borrow_apr,
+            utilization_ratio_bps,
+            self.config.fee_config.take_rate_bps,
+        )?;
 
         self.last_accrual_timestamp = current_timestamp;
 
@@ -91,25 +99,12 @@ impl Pool {
         // Interest accrues over the real interval above; the controller integrates over a clamped one, so
         // an idle pool cannot ask for a step wider than the modifier band.
         let controller_seconds = seconds_passed.min(MAX_IR_INTEGRATION_SECONDS);
-        let utilization_error = (controller_seconds as i128)
-            .checked_mul(utilization_diff_bps)
-            .map_over_or_underflow()?;
-        // Above target the rate rises and below it falls, so borrowing and supply pull utilization back
-        // (Blend v2's `calc_accrual`). Each step's size rounds toward zero.
-        let new_interest_rate_modifier_bps = if utilization_diff_bps >= 0 {
-            let rate_diff = utilization_error
-                .fixed_mul_floor(self.config.ir_reactivity_constant as i128, BPS_FACTOR)
-                .map_over_or_underflow()?;
-
-            i128::min(MAX_IR_MODIFIER, self.interest_rate_modifier_bps.saturating_add(rate_diff))
-        } else {
-            let rate_diff = utilization_error
-                .fixed_mul_ceil(self.config.ir_reactivity_constant as i128, BPS_FACTOR)
-                .map_over_or_underflow()?
-                .checked_neg()
-                .map_over_or_underflow()?;
-            i128::max(MIN_IR_MODIFIER, self.interest_rate_modifier_bps.saturating_sub(rate_diff))
-        };
+        let new_interest_rate_modifier_bps = next_interest_rate_modifier(
+            self.interest_rate_modifier_bps,
+            utilization_diff_bps,
+            controller_seconds,
+            self.config.ir_reactivity_constant,
+        )?;
 
         self.interest_rate_modifier_bps = new_interest_rate_modifier_bps;
 
@@ -118,6 +113,10 @@ impl Pool {
 
     // Get current annual percentage yields (APY) for borrowing and supplying
     // based on the pool's utilization ratio, interest rate model, and accrual model
+    #[cfg_attr(
+        feature = "certora-modular",
+        crate::summarized(crate::certora_spec::modular_admin::get_apy)
+    )]
     pub fn get_apy(&self, e: &Env) -> Result<AnnualPercentageYields, MCError> {
         let utilization_ratio_bps = self.compute_utilization_ratio_bps()?;
 
@@ -133,16 +132,10 @@ impl Pool {
             .fixed_mul_floor(BPS_FACTOR - self.config.fee_config.take_rate_bps as i128, BPS_FACTOR)
             .map_over_or_underflow()?; // safe
 
-        let apy_bps = |apr_bps: i128| -> Result<u32, MCError> {
-            // Past this APR a year's compounding no longer fits `u32` bps, and well past it the year's
-            // exponentiation itself overflows; one stressed pool would otherwise fail `get_market_data`.
-            if apr_bps >= APY_SATURATING_APR_BPS {
-                return Ok(u32::MAX);
-            }
-            let multiplier =
-                self.config.accrual_model.compute_multiplier(e, apr_bps, SECONDS_IN_YEAR)?;
-            multiplier_to_percentage_increase(multiplier)
-        };
+        #[cfg(not(feature = "certora-modular"))]
+        let apy_bps = apy_bps_closure!(self.config.accrual_model, e);
+        #[cfg(feature = "certora-modular")]
+        let apy_bps = |apr_bps: i128| apy_bps(&self.config.accrual_model, e, apr_bps);
 
         Ok(AnnualPercentageYields {
             borrow_bps: apy_bps(borrow_apr)?,
@@ -174,6 +167,20 @@ impl Pool {
 /// from here on.
 pub const APY_SATURATING_APR_BPS: i128 = 130_000;
 
+#[cfg(any(feature = "certora-modular", feature = "testutils"))]
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_admin::apy_bps)
+)]
+pub fn apy_bps(
+    accrual_model: &crate::accrual::AccrualModel,
+    e: &Env,
+    apr_bps: i128,
+) -> Result<u32, MCError> {
+    let apy_bps = apy_bps_closure!(accrual_model, e);
+    apy_bps(apr_bps)
+}
+
 fn multiplier_to_percentage_increase(multiplier: i128) -> Result<u32, MCError> {
     const SCALE_DIVISOR: i128 = SCALED_FIXED_POINT_DENOMINATOR / BPS_FACTOR;
 
@@ -182,4 +189,79 @@ fn multiplier_to_percentage_increase(multiplier: i128) -> Result<u32, MCError> {
     }
     let increase_bps = multiplier / SCALE_DIVISOR - BPS_FACTOR;
     Ok(increase_bps.clamp(0, u32::MAX as i128) as u32)
+}
+
+#[inline]
+#[cfg_attr(feature = "certora-summaries", crate::summarized(crate::summaries::compound_debt))]
+pub fn compound_debt(
+    e: &Env,
+    total_borrowed: i128,
+    accrual_multiplier: i128,
+) -> Result<i128, MCError> {
+    // Use I256 to avoid overflow when total_borrowed * accrual_multiplier exceeds
+    // i128::MAX before the division by SCALED_FIXED_POINT_DENOMINATOR.
+    let a = math_utils::i256(e, total_borrowed);
+    let b = math_utils::i256(e, accrual_multiplier);
+    let denom = math_utils::i256(e, SCALED_FIXED_POINT_DENOMINATOR);
+    let product = a.mul(&b);
+    let remainder = product.rem_euclid(&denom);
+    let zero = I256::from_i32(e, 0);
+    let result_i256 = if remainder == zero {
+        product.div(&denom)
+    } else {
+        product.div(&denom).add(&I256::from_i32(e, 1))
+    };
+
+    math_utils::narrow(e, &result_i256).map_over_or_underflow()
+}
+
+#[inline]
+#[cfg_attr(feature = "certora-summaries", crate::summarized(crate::summaries::take_rate_share))]
+pub fn take_rate_share(accrued: i128, take_rate_bps: u32) -> Result<i128, MCError> {
+    accrued.fixed_mul_floor(take_rate_bps as i128, BPS_FACTOR).map_over_or_underflow()
+}
+
+#[inline]
+#[cfg_attr(feature = "certora-summaries", crate::summarized(crate::summaries::supply_apr))]
+pub fn supply_apr(
+    borrow_apr_bps: i128,
+    utilization_ratio_bps: i128,
+    take_rate_bps: u32,
+) -> Result<i128, MCError> {
+    borrow_apr_bps
+        .fixed_mul_floor(utilization_ratio_bps, BPS_FACTOR)
+        .map_over_or_underflow()?
+        .fixed_mul_floor(BPS_FACTOR - take_rate_bps as i128, BPS_FACTOR)
+        .map_over_or_underflow()
+}
+
+#[inline]
+#[cfg_attr(
+    feature = "certora-summaries",
+    crate::summarized(crate::summaries::next_interest_rate_modifier)
+)]
+pub fn next_interest_rate_modifier(
+    interest_rate_modifier_bps: i128,
+    utilization_diff_bps: i128,
+    controller_seconds: u64,
+    ir_reactivity_constant: u32,
+) -> Result<i128, MCError> {
+    let utilization_error =
+        (controller_seconds as i128).checked_mul(utilization_diff_bps).map_over_or_underflow()?;
+    // Above target the rate rises and below it falls, so borrowing and supply pull utilization back
+    // (Blend v2's `calc_accrual`). Each step's size rounds toward zero.
+    if utilization_diff_bps >= 0 {
+        let rate_diff = utilization_error
+            .fixed_mul_floor(ir_reactivity_constant as i128, BPS_FACTOR)
+            .map_over_or_underflow()?;
+
+        Ok(i128::min(MAX_IR_MODIFIER, interest_rate_modifier_bps.saturating_add(rate_diff)))
+    } else {
+        let rate_diff = utilization_error
+            .fixed_mul_ceil(ir_reactivity_constant as i128, BPS_FACTOR)
+            .map_over_or_underflow()?
+            .checked_neg()
+            .map_over_or_underflow()?;
+        Ok(i128::max(MIN_IR_MODIFIER, interest_rate_modifier_bps.saturating_sub(rate_diff)))
+    }
 }

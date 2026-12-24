@@ -75,3 +75,6 @@ tmp/
 CLAUDE.md
 
 /contracts/controlled-oracle
+
+# Prover run scratch, created by certoraSorobanProver.py
+.certora_internal/
