@@ -1,7 +1,99 @@
 use soroban_fixed_point_math::FixedPoint;
 use soroban_sdk::{Env, I256};
 
+#[cfg(feature = "certora")]
+pub use crate::certora_spec::i256_model::{
+    fixed_div_ceil as i256_fixed_div_ceil, fixed_mul_ceil as scaled_mul_ceil,
+    fixed_mul_floor as scaled_mul_floor, from_i128 as i256, to_i128 as narrow,
+};
 use crate::error::MCError;
+
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+pub fn i256(e: &Env, x: i128) -> I256 {
+    I256::from_i128(e, x)
+}
+
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+pub fn narrow(_e: &Env, v: &I256) -> Option<i128> {
+    v.to_i128()
+}
+
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+pub fn i256_fixed_div_ceil(e: &Env, x: &I256, y: &I256, denominator: &I256) -> I256 {
+    soroban_fixed_point_math::SorobanFixedPoint::fixed_div_ceil(x, e, y, denominator)
+}
+
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+pub fn scaled_mul_floor(e: &Env, x: i128, y: i128, denominator: i128) -> i128 {
+    soroban_fixed_point_math::SorobanFixedPoint::fixed_mul_floor(&x, e, &y, &denominator)
+}
+
+#[cfg(not(feature = "certora"))]
+#[inline(always)]
+pub fn scaled_mul_ceil(e: &Env, x: i128, y: i128, denominator: i128) -> i128 {
+    soroban_fixed_point_math::SorobanFixedPoint::fixed_mul_ceil(&x, e, &y, &denominator)
+}
+
+#[inline(always)]
+pub fn pow10(decimals: u32) -> i128 {
+    #[cfg(not(any(feature = "certora-steps", feature = "certora-oracle-model")))]
+    return 10_i128.pow(decimals);
+    #[cfg(any(feature = "certora-steps", feature = "certora-oracle-model"))]
+    return match decimals {
+        0 => 1,
+        1 => 10,
+        2 => 100,
+        3 => 1000,
+        4 => 10000,
+        5 => 100000,
+        6 => 1000000,
+        7 => 10000000,
+        8 => 100000000,
+        9 => 1000000000,
+        10 => 10000000000,
+        11 => 100000000000,
+        12 => 1000000000000,
+        13 => 10000000000000,
+        14 => 100000000000000,
+        15 => 1000000000000000,
+        16 => 10000000000000000,
+        17 => 100000000000000000,
+        18 => 1000000000000000000,
+        19 => 10000000000000000000,
+        20 => 100000000000000000000,
+        21 => 1000000000000000000000,
+        22 => 10000000000000000000000,
+        23 => 100000000000000000000000,
+        24 => 1000000000000000000000000,
+        25 => 10000000000000000000000000,
+        26 => 100000000000000000000000000,
+        27 => 1000000000000000000000000000,
+        28 => 10000000000000000000000000000,
+        29 => 100000000000000000000000000000,
+        30 => 1000000000000000000000000000000,
+        31 => 10000000000000000000000000000000,
+        32 => 100000000000000000000000000000000,
+        33 => 1000000000000000000000000000000000,
+        34 => 10000000000000000000000000000000000,
+        35 => 100000000000000000000000000000000000,
+        36 => 1000000000000000000000000000000000000,
+        37 => 10000000000000000000000000000000000000,
+        38 => 100000000000000000000000000000000000000,
+        _ => panic!("attempt to multiply with overflow"),
+    };
+}
+
+#[inline(always)]
+pub fn checked_pow10(decimals: u32) -> Option<i128> {
+    #[cfg(not(any(feature = "certora-steps", feature = "certora-oracle-model")))]
+    return 10_i128.checked_pow(decimals);
+    #[cfg(any(feature = "certora-steps", feature = "certora-oracle-model"))]
+    return if decimals <= 38 { Some(pow10(decimals)) } else { None };
+}
 
 pub trait MathUtils<T> {
     fn map_over_or_underflow(self) -> Result<T, MCError>;
@@ -12,6 +104,23 @@ impl<T> MathUtils<T> for Option<T> {
         self.ok_or(MCError::OverOrUnderflow)
     }
 }
+
+// Expanded in place in the shipped loop, keeping its code unchanged, and in a standalone fn that
+// a prover build summarizes.
+macro_rules! bin_pow_step_body {
+    ($e:ident, $result_w:expr, $base_w:expr, $exp:expr, $denom:expr, $last:expr) => {
+        if $exp & 1 == 1 {
+            $result_w = i256_fixed_mul_floor($e, &$result_w, &$base_w, &$denom);
+        }
+        $exp >>= 1;
+        if $exp == 0 {
+            $last;
+        }
+        $base_w = i256_fixed_mul_floor($e, &$base_w, &$base_w, &$denom);
+    };
+}
+#[cfg(feature = "certora-summaries")]
+pub(crate) use bin_pow_step_body;
 
 // `O(log(n))` algorithm for quick exponentiation of fixed-point decimal number representations
 // with multiplication flooring.
@@ -32,6 +141,10 @@ impl<T> MathUtils<T> for Option<T> {
 // # Returns
 // * `Result<i128, MCError>` - The result of base^exp in fixed-point representation, or an error if
 //   overflow occurs
+#[cfg_attr(
+    feature = "certora-summaries",
+    certora_summary::summarized(crate::certora_spec::summaries::bin_pow)
+)]
 pub fn bin_pow(e: &Env, base: i128, mut exp: u64, denominator: i128) -> Result<i128, MCError> {
     if exp == 0 {
         return Ok(denominator);
@@ -40,8 +153,8 @@ pub fn bin_pow(e: &Env, base: i128, mut exp: u64, denominator: i128) -> Result<i
         return fixed_mul(denominator, base, denominator);
     }
 
-    let denom = I256::from_i128(e, denominator);
-    let mut base_w = I256::from_i128(e, base);
+    let denom = i256(e, denominator);
+    let mut base_w = i256(e, base);
     let mut result_w = denom.clone();
 
     // NB: exp >= 2 here (exp == 0 and exp == 1 handled above), so the loop
@@ -51,17 +164,28 @@ pub fn bin_pow(e: &Env, base: i128, mut exp: u64, denominator: i128) -> Result<i
     // more importantly, prevents a host panic from squaring an extreme base
     // whose result we wouldn't have used anyway.
     loop {
-        if exp & 1 == 1 {
-            result_w = i256_fixed_mul_floor(e, &result_w, &base_w, &denom);
-        }
-        exp >>= 1;
-        if exp == 0 {
+        #[cfg(not(feature = "certora-summaries"))]
+        bin_pow_step_body!(e, result_w, base_w, exp, denom, break);
+        #[cfg(feature = "certora-summaries")]
+        if bin_pow_step(e, &mut result_w, &mut base_w, &mut exp, &denom) {
             break;
         }
-        base_w = i256_fixed_mul_floor(e, &base_w, &base_w, &denom);
     }
 
-    result_w.to_i128().map_over_or_underflow()
+    narrow(e, &result_w).map_over_or_underflow()
+}
+
+#[cfg(any(feature = "certora-summaries", feature = "testutils"))]
+#[cfg_attr(feature = "certora-summaries", crate::summarized(crate::summaries::bin_pow_step))]
+pub fn bin_pow_step(
+    e: &Env,
+    result_w: &mut I256,
+    base_w: &mut I256,
+    exp: &mut u64,
+    denom: &I256,
+) -> bool {
+    bin_pow_step_body!(e, *result_w, *base_w, *exp, *denom, return true);
+    false
 }
 
 // `O(log(n))` algorithm for quick exponentiation of fixed-point decimal number representations
@@ -86,8 +210,8 @@ pub fn bin_pow_ceil(e: &Env, base: i128, mut exp: u64, denominator: i128) -> Res
         return fixed_mul_ceil(denominator, base, denominator);
     }
 
-    let denom = I256::from_i128(e, denominator);
-    let mut base_w = I256::from_i128(e, base);
+    let denom = i256(e, denominator);
+    let mut base_w = i256(e, base);
     let mut result_w = denom.clone();
 
     // See `bin_pow` for the loop-shape rationale: shift first, break before
@@ -103,14 +227,18 @@ pub fn bin_pow_ceil(e: &Env, base: i128, mut exp: u64, denominator: i128) -> Res
         base_w = i256_fixed_mul_ceil(e, &base_w, &base_w, &denom);
     }
 
-    result_w.to_i128().map_over_or_underflow()
+    narrow(e, &result_w).map_over_or_underflow()
 }
 
 // Fixed-point floor multiplication on I256: floor(x * y / denominator).
-// I256::div truncates toward zero, which equals floor for non-negative operands --
-// and all callers here operate on growth factors that are >= 0.
+// I256::div truncates toward zero, so this is floor only for non-negative operands; callers must
+// pass >= 0.
 #[inline]
-fn i256_fixed_mul_floor(_e: &Env, x: &I256, y: &I256, denominator: &I256) -> I256 {
+#[cfg_attr(
+    feature = "certora-summaries",
+    certora_summary::summarized(crate::certora_spec::summaries::i256_fixed_mul_floor)
+)]
+pub fn i256_fixed_mul_floor(_e: &Env, x: &I256, y: &I256, denominator: &I256) -> I256 {
     x.mul(y).div(denominator)
 }
 

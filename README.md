@@ -134,16 +134,17 @@ libs/
 └── moderc3156/                # EIP-3156-style flash-loan interface
 
 tests/                         # Integration, fuzz and resource-limit tests
+certora/                       # Formal verification: rules, prover confs and patches
 packages/                      # TypeScript SDK and CLI
 scripts/                       # Deployment and governance checks
-docs/                          # API, parameters, multisig and fuzzing guides
+docs/                          # API, parameters, multisig, fuzzing and formal verification
 audits/                        # Audit reports
 ```
 
 ## Security
 
 - **Audits** — Halborn and Highland Security; reports are in [`audits/`](audits/).
-- **Formal verification** — Certora Prover proofs for the Market contract's entry points are being finalized.
+- **Formal verification** — a Certora Prover suite covers the Market contract and the Chainlink and RedStone adapters; [`docs/verification.md`](docs/verification.md) states its scope, method and assumptions, and the rules are in [`certora/`](certora/).
 - **Governance** — on owned markets, economic parameters, gate installs, and token-code approvals wait out `update_in_queue_period`; status, pool switches, the guardian, fee beneficiaries, and farms change at once. The insurance fund can also freeze or reopen a market, except where the admin has locked the freeze. Code upgrades need both the Market Manager admin and the market admin. A market upgrade waits out the market's upgrade period and a manager upgrade waits 12 hours; users therefore get at least the shorter of the two as notice. Oracle-router changes and NAV role grants have their own timelocks, set at deployment; insurance-fund upgrades wait 72 hours.
 - **Exits** — freezes and access gates never block repaying, withdrawing, or removing collateral. Withdrawals wait while the pool has an open bad-debt claim, are rationed past its utilization limit, and need live prices while the account has debt.
 - **Oracle** — the market refuses stale, future, and non-positive prices; the router serves a price only when enough of its sources agree.

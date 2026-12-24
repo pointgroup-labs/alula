@@ -1,0 +1,48 @@
+diff --git a/src/main/kotlin/verifier/LExpVcCheckerConfig.kt b/src/main/kotlin/verifier/LExpVcCheckerConfig.kt
+index 013276dc..7bf4b15b 100644
+--- a/src/main/kotlin/verifier/LExpVcCheckerConfig.kt
++++ b/src/main/kotlin/verifier/LExpVcCheckerConfig.kt
+@@ -453,7 +453,21 @@ data class LExpVcCheckerConfig(
+                 solverChoiceDefault = localSettings.solverProgramChoiceDefault
+             )
+ 
++            val bvSolvers = usersSolversOrDefault(
++                Config.BVsolvers,
++                timeout,
++                SolverConfig.LogicFeatures(
++                    SmtTheory.ArithmeticOperations.BitVector.toSolverConfigArithOps(),
++                    usesDatatypes = false,
++                    VcFeature.Quantification in usedFeatures
++                ),
++                overrideSolvers = localSettings.overrideSolvers,
++                solverProgramChoice = localSettings.solverProgramChoice.toList(),
++                solverChoiceDefault = localSettings.solverProgramChoiceDefault
++            )
++
+             return config.copy(
++                bvSolvers = bvSolvers,
+                 liaSolvers = liaSolvers,
+                 niaSolvers = niaSolvers,
+                 configSolverChoice = configSolverChoice,
+diff --git a/src/main/kotlin/verifier/TACVerifier.kt b/src/main/kotlin/verifier/TACVerifier.kt
+index c8bacb03..7f922484 100644
+--- a/src/main/kotlin/verifier/TACVerifier.kt
++++ b/src/main/kotlin/verifier/TACVerifier.kt
+@@ -495,7 +495,7 @@ class TACVerifier private constructor(
+                     TimeoutCracker.solve(finalTac) { tacProgram, localSettings ->
+                         leinoVCWithSplitting(tacProgram, localSettings) }
+                 }
+-                val localSettings = if (isCMDLineSanityRule) { sanityLocalSettings() } else { LocalSettings() }
++                val localSettings = if (isCMDLineSanityRule || rule.ruleType is SpecType.Single.GeneratedFromBasicRule.SanityRule.VacuityCheck) { sanityLocalSettings() } else { LocalSettings() }
+                 maybeTimeoutCracker() ?: leinoVCWithSplitting(finalTac, localSettings)
+             }
+             statistics.smt = statistics.smt.copy(finishTime = TimeSinceStart())
+@@ -729,7 +729,7 @@ class TACVerifier private constructor(
+              */
+             val timeout = with(subProblem) {
+                 when {
+-                    !splittable -> Config.getSolverTimeout()
++                    !splittable -> Config.getSolverTimeout(solverTimeout = localSettings.solverTimeout.inWholeSeconds.toInt())
+                     isRoot -> Config.LowSplitTimeout.get().seconds
+                     address is Block -> {
+                         val removed = sideScore.blocks

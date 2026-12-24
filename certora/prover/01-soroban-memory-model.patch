@@ -1,0 +1,3094 @@
+diff --git a/src/main/kotlin/analysis/dataflow/DefAnalysis.kt b/src/main/kotlin/analysis/dataflow/DefAnalysis.kt
+index 94b3c04f..bed6a59c 100644
+--- a/src/main/kotlin/analysis/dataflow/DefAnalysis.kt
++++ b/src/main/kotlin/analysis/dataflow/DefAnalysis.kt
+@@ -17,6 +17,7 @@
+ 
+ package analysis.dataflow
+ 
++import algorithms.SCCGraph
+ import analysis.*
+ import com.certora.collect.*
+ import config.*
+@@ -28,6 +29,7 @@ import tac.*
+ import utils.*
+ import vc.data.*
+ import java.math.BigInteger
++import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.atomic.AtomicInteger
+ import java.util.stream.Collectors
+ 
+@@ -144,6 +146,38 @@ abstract class DefAnalysis<
+         undef = a.undef + b.undef
+     )
+ 
++    /**
++        Find a set of "easy" variables (see [DefState.easy]).  We could do a very thorough search here, but that
++        would be slow.  Instead, we simply look for variables that are only defined in blocks with a single
++        common successor.  Because we apply [TACDSA] early in the pipeline, we expect that most variables will
++        fit into this category.  We might miss a few variables that could be considered "easy" but don't fit
++        this filter, but the only consequence is that we might have a little extra overhead from tracking them
++        as "hard" variables.
++    */
++    protected val easyVars: Set<TACSymbol.Var> by lazy {
++        ArrayHashSet<TACSymbol.Var>().also { easyVars ->
++            lastDefs.forEachEntry { (v, ptrs) ->
++                if (ptrs.allSame { graph.succ(it.block) }) {
++                    easyVars += v
++                }
++            }
++        }
++    }
++
++    /** The blocks [entryStates] has a state for: everything reachable from the roots of the SCC graph. */
++    protected val rootReachableBlocks: Set<NBId> by lazy {
++        val blockGraph = blockView.blockGraph(graph)
++        ArrayHashSet<NBId>().also { seen ->
++            val work = arrayDequeOf<NBId>(SCCGraph(blockGraph).roots)
++            while (work.isNotEmpty()) {
++                val b = work.removeLast()
++                if (seen.add(b)) {
++                    blockGraph[b]?.let { work.addAll(it) }
++                }
++            }
++        }
++    }
++
+     /**
+         The [DefState] at the entry to each block.
+      */
+@@ -160,22 +194,6 @@ abstract class DefAnalysis<
+             Direction.FORWARD,
+             blockView
+         ) {
+-            /**
+-                Find a set of "easy" variables (see [DefState.easy]).  We could do a very thorough search here, but that
+-                would be slow.  Instead, we simply look for variables that are only defined in blocks with a single
+-                common successor.  Because we apply [TACDSA] early in the pipeline, we expect that most variables will
+-                fit into this category.  We might miss a few variables that could be considered "easy" but don't fit
+-                this filter, but the only consequence is that we might have a little extra overhead from tracking them
+-                as "hard" variables.
+-            */
+-            val easyVars: Set<TACSymbol.Var> = ArrayHashSet<TACSymbol.Var>().also { easyVars ->
+-                lastDefs.forEachEntry { (v, ptrs) ->
+-                    if (ptrs.allSame { graph.succ(it.block) }) {
+-                        easyVars += v
+-                    }
+-                }
+-            }
+-
+             override fun transform(inState: DefState, block: V): DefState {
+                 var (easy, hard, undef) = inState
+                 block.commands.forEach {
+@@ -255,18 +273,65 @@ abstract class GenericLooseDefAnalysis<
+                 // want bugs that depend on the number of queries!
+                 if (Config.TestMode.get()) {
+                     val superDefs = super.findDefsInPriorBlocks(v, pointer)
++                    val demandDefs = entryDefs(v, pointer)
++                    check(demandDefs == superDefs) {
++                        "Demand-driven def analysis disagreement in ${graph.name} for $v at $pointer: $demandDefs != $superDefs"
++                    }
+                     check(it == superDefs) {
+                         "Def analysis disagreement in ${graph.name} for $v at $pointer: $it != $superDefs"
+                     }
+                 }
+             }
+         } else {
+-            // Trigger the (lazy) dataflow analysis, and use the result.
+-            return super.findDefsInPriorBlocks(v, pointer)
++            return entryDefs(v, pointer)
+         }
+     }
+ 
+     private val slowQueryCount = AtomicInteger(0)
++
++    /** Reaching definitions at block entry, keyed by (variable, block). */
++    private val entryDefsMemo = ConcurrentHashMap<Pair<TACSymbol.Var, NBId>, TreapSet<CmdPointer>>()
++
++    /**
++        The whole-program dataflow's answer, computed per (variable, block) on demand: the analysis is separable per
++        variable, while its map unions at every join made it quadratic on large programs.
++     */
++    private fun entryDefs(v: TACSymbol.Var, pointer: CmdPointer): Pair<Set<CmdPointer>, Boolean> {
++        val block = pointer.block
++        if (block !in rootReachableBlocks) {
++            throw NullPointerException("No def-analysis entry state for unreachable block $block")
++        }
++        val easy = v in easyVars
++        val defs = if (v !in lastDefs) {
++            treapSetOf()
++        } else {
++            entryDefsMemo[v to block] ?: searchEntryDefs(v, block, easy).let { entryDefsMemo.putIfAbsent(v to block, it) ?: it }
++        }
++        return if (defs.isEmpty()) { treapSetOf<CmdPointer>() to true } else { defs to false }
++    }
++
++    private fun searchEntryDefs(v: TACSymbol.Var, start: NBId, easy: Boolean): TreapSet<CmdPointer> {
++        var defs = treapSetOf<CmdPointer>()
++        val visited = ArrayHashSet<NBId>(127)
++        val workList = arrayDequeOf<Set<NBId>>(graph.pred(start))
++        while (workList.isNotEmpty()) {
++            for (block in workList.removeFirst()) {
++                if (block !in rootReachableBlocks || !visited.add(block)) {
++                    continue
++                }
++                val found = lastDef(block, v)?.let { treapSetOf(it) }
++                    ?: if (block != start) { entryDefsMemo[v to block] } else { null }
++                if (found == null) {
++                    workList.addFirst(graph.pred(block))
++                } else if (easy && found.isNotEmpty()) {
++                    return lastDefs[v]!!
++                } else {
++                    defs += found
++                }
++            }
++        }
++        return if (easy) { treapSetOf() } else { defs }
++    }
+ }
+ 
+ class LooseDefAnalysis private constructor(
+diff --git a/src/main/kotlin/analysis/dataflow/GlobalValueNumbering.kt b/src/main/kotlin/analysis/dataflow/GlobalValueNumbering.kt
+index b87031b7..76e3b613 100644
+--- a/src/main/kotlin/analysis/dataflow/GlobalValueNumbering.kt
++++ b/src/main/kotlin/analysis/dataflow/GlobalValueNumbering.kt
+@@ -98,13 +98,24 @@ class GlobalValueNumbering(graph: TACCommandGraph, val followIdentities: Boolean
+         val selfDom = graph.cache.domination.calcFrontiers(true)
+         val phis = ConcurrentHashMap<NBId, TreapSet<TACSymbol.Var>>()
+ 
++        // [transform] only reads a block's phis intersected with the variables live before its first command, so
++        // dead ones are never stored: inserting every one was the front end's bottleneck on unrolled batch rules.
++        val liveAtEntry = ArrayHashMap<NBId, Set<TACSymbol.Var>>()
++        fun liveAt(b: NBId) = liveAtEntry.getOrPut(b) {
++            graph.elab(b).commands.firstOrNull()?.let { graph.cache.lva.liveVariablesBefore(it.ptr) }.orEmpty()
++        }
++
+         // Add a "phi node" at the domination frontier of each def for v.
+         // This simulates DSA, where at each domination frontier we must have a new version of the variable,
+         // and should then proceed to process the new variables domination frontier (hence `getReachable`).
++        // Variables defined in the same blocks share one iterated frontier; computing it per variable was quadratic.
++        val frontierClosures = HashMap<TreapSet<NBId>, Set<NBId>>()
+         vars.entries.forEach { (v, defs) ->
+-            getReachable(defs.flatMap { selfDom[it].orEmpty() }, selfDom::get)
++            frontierClosures.getOrPut(defs) { getReachable(defs.flatMap { selfDom[it].orEmpty() }, selfDom::get) }
+                 .forEach {
+-                    phis.merge(it, treapSetOf(v), TreapSet<TACSymbol.Var>::plus)
++                    if (v in liveAt(it)) {
++                        phis.merge(it, treapSetOf(v), TreapSet<TACSymbol.Var>::plus)
++                    }
+                 }
+         }
+ 
+diff --git a/src/main/kotlin/analysis/numeric/IndexedQualifierMap.kt b/src/main/kotlin/analysis/numeric/IndexedQualifierMap.kt
+new file mode 100644
+index 00000000..ba9273d1
+--- /dev/null
++++ b/src/main/kotlin/analysis/numeric/IndexedQualifierMap.kt
+@@ -0,0 +1,222 @@
++/*
++ *     The Certora Prover
++ *     Copyright (C) 2025  Certora Ltd.
++ *
++ *     This program is free software: you can redistribute it and/or modify
++ *     it under the terms of the GNU General Public License as published by
++ *     the Free Software Foundation, version 3 of the License.
++ *
++ *     This program is distributed in the hope that it will be useful,
++ *     but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *     GNU General Public License for more details.
++ *
++ *     You should have received a copy of the GNU General Public License
++ *     along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package analysis.numeric
++
++import com.certora.collect.*
++import datastructures.stdcollections.*
++import utils.lazy
++import vc.data.TACSymbol
++import java.util.concurrent.ConcurrentHashMap
++
++/**
++ * Persistent values and an exact reverse index. references(q) must enumerate
++ * exactly the variables v for which q.relates(v), including absent map keys.
++ * The index is derived data and is deliberately excluded from equality.
++ * The index is built on first use (at once for an empty map), the hash only when asked for; both are then carried
++ * through updates entry by entry: rebuilding them for each derived state was quadratic.
++ */
++class IndexedQualifierMap<Q : SelfQualifier<Q>, I : WithQualifiers<Q, I>> private constructor(
++    val values: TreapMap<TACSymbol.Var, I>,
++    private val index: Lazy<TreapMap<TACSymbol.Var, TreapSet<TACSymbol.Var>>>,
++    private val hash: Lazy<Int>,
++    private val references: (Q) -> Iterable<TACSymbol.Var>
++) {
++    constructor(
++        values: TreapMap<TACSymbol.Var, I>,
++        references: (Q) -> Iterable<TACSymbol.Var>
++    ) : this(
++        values,
++        if (values.isEmpty()) { lazyOf(treapMapOf()) } else { lazy(LazyThreadSafetyMode.PUBLICATION) { buildIndex(values, references) } },
++        lazy(LazyThreadSafetyMode.PUBLICATION) { values.hashCode() },
++        references
++    )
++
++    private val mentions: TreapMap<TACSymbol.Var, TreapSet<TACSymbol.Var>> get() = index.value
++
++    operator fun get(owner: TACSymbol.Var): I? = values[owner]
++
++    private fun referencesOf(value: I?): Set<TACSymbol.Var> =
++        value?.qual?.flatMap(references)?.toSet().orEmpty()
++
++    private fun reindex(
++        index: TreapMap<TACSymbol.Var, TreapSet<TACSymbol.Var>>,
++        owner: TACSymbol.Var,
++        old: I?,
++        value: I?
++    ): TreapMap<TACSymbol.Var, TreapSet<TACSymbol.Var>> {
++        if (old?.qual == value?.qual) {
++            return index
++        }
++        val before = referencesOf(old)
++        val after = referencesOf(value)
++        var result = index
++        // Membership loops rather than set minus: stdcollections' minus builds a TreapSet per call.
++        for (v in before) {
++            if (v !in after) {
++                val owners = result[v]!! - owner
++                result = if (owners.isEmpty()) { result - v } else { result.put(v, owners) }
++            }
++        }
++        for (v in after) {
++            if (v !in before) {
++                result = result.put(v, (result[v] ?: treapSetOf()) + owner)
++            }
++        }
++        return result
++    }
++
++    /** The [Map.hashCode] contract: the sum over entries of key hash xor value hash. */
++    private fun entryHash(owner: TACSymbol.Var, value: I?): Int =
++        if (value == null) { 0 } else { owner.hashCode() xor value.hashCode() }
++
++    private fun derive(next: TreapMap<TACSymbol.Var, I>, changes: Sequence<Triple<TACSymbol.Var, I?, I?>>): IndexedQualifierMap<Q, I> {
++        val keepIndex = index.isInitialized()
++        val keepHash = hash.isInitialized()
++        if (!keepIndex && !keepHash) {
++            return IndexedQualifierMap(next, references)
++        }
++        val changed = changes.filter { (_, old, value) -> old !== value }.toList()
++        // Joins can change most qualifiers at once; past a quarter of the entries the index is rebuilt on demand.
++        val qualChanges = changed.count { (_, old, value) -> old?.qual != value?.qual }
++        // TreapMap.size walks the whole map: a handful of changes is patched without asking for it.
++        val patchIndex = keepIndex && (qualChanges <= 8 || qualChanges * 4 <= next.size)
++        var nextIndex = if (patchIndex) { mentions } else { null }
++        var nextHash = if (keepHash) { hash.value } else { 0 }
++        for ((owner, old, value) in changed) {
++            nextIndex = nextIndex?.let { reindex(it, owner, old, value) }
++            if (keepHash) {
++                nextHash += entryHash(owner, value) - entryHash(owner, old)
++            }
++        }
++        return IndexedQualifierMap(
++            next,
++            nextIndex?.let { lazyOf(it) } ?: lazy(LazyThreadSafetyMode.PUBLICATION) { buildIndex(next, references) },
++            if (keepHash) { lazyOf(nextHash) } else { lazy(LazyThreadSafetyMode.PUBLICATION) { next.hashCode() } },
++            references
++        )
++    }
++
++    private fun replace(owner: TACSymbol.Var, value: I?): IndexedQualifierMap<Q, I> {
++        val old = values[owner]
++        if (old == value) {
++            return this
++        }
++        val next = if (value == null) { values - owner } else { values.put(owner, value) }
++        return derive(next, sequenceOf(Triple(owner, old, value)))
++    }
++
++    /** This map with its values replaced by [next]; a built index or hash is updated by the entries that differ. */
++    fun withValues(next: TreapMap<TACSymbol.Var, I>): IndexedQualifierMap<Q, I> =
++        if (next === values) {
++            this
++        } else {
++            derive(next, values.zip(next).map { (owner, change) -> Triple(owner, change.first, change.second) })
++        }
++
++    /** [transform] applied to every value; only the entries it changes (by identity) are diffed, not the whole map. */
++    fun parallelUpdateValues(transform: (I) -> I): IndexedQualifierMap<Q, I> {
++        val changes = ConcurrentHashMap<TACSymbol.Var, Pair<I, I>>()
++        val next = values.parallelUpdateValues { owner, value ->
++            transform(value).also { if (it !== value) { changes[owner] = value to it } }
++        }
++        return if (changes.isEmpty()) {
++            this
++        } else {
++            derive(next, changes.entries.asSequence().map { (owner, change) -> Triple(owner, change.first, change.second) })
++        }
++    }
++
++    /** The entries on keys of both maps, merged by [merger]; only the dropped and changed entries are diffed. */
++    fun parallelIntersect(other: TreapMap<TACSymbol.Var, I>, merger: (I, I) -> I): IndexedQualifierMap<Q, I> {
++        val changes = ConcurrentHashMap<TACSymbol.Var, Pair<I, I?>>()
++        val next = values.parallelMerge(other) { owner, mine, theirs ->
++            when {
++                mine == null -> null
++                theirs == null -> { changes[owner] = mine to null; null }
++                else -> merger(mine, theirs).also { if (it !== mine) { changes[owner] = mine to it } }
++            }
++        }
++        return if (changes.isEmpty()) {
++            this
++        } else {
++            derive(next, changes.entries.asSequence().map { (owner, change) -> Triple(owner, change.first, change.second) })
++        }
++    }
++
++    /** This map without the entries failing [keep]; only the removed entries are diffed. */
++    fun retainAllValues(keep: (I) -> Boolean): IndexedQualifierMap<Q, I> {
++        val removed = mutableListOf<Triple<TACSymbol.Var, I?, I?>>()
++        val next = values.updateValues { owner, value ->
++            if (keep(value)) { value } else { removed += Triple(owner, value, null); null }
++        }
++        return if (removed.isEmpty()) { this } else { derive(next, removed.asSequence()) }
++    }
++
++    fun put(owner: TACSymbol.Var, value: I): IndexedQualifierMap<Q, I> =
++        replace(owner, value)
++
++    operator fun plus(entry: Pair<TACSymbol.Var, I>): IndexedQualifierMap<Q, I> =
++        put(entry.first, entry.second)
++
++    operator fun minus(owner: TACSymbol.Var): IndexedQualifierMap<Q, I> =
++        replace(owner, null)
++
++    fun mapKilledValues(
++        lhs: TACSymbol.Var,
++        lhsEquiv: Set<TACSymbol.Var>,
++        mapper: (TACSymbol.Var, I) -> I
++    ): IndexedQualifierMap<Q, I> {
++        // Snapshot candidates AND input values before updating any memberships.
++        val candidates = ((mentions[lhs] ?: treapSetOf()) + lhsEquiv) - lhs
++        var result = this
++        for (owner in candidates) {
++            val value = values[owner] ?: continue
++            result = result.put(owner, mapper(owner, value))
++        }
++        return result
++    }
++
++    override fun equals(other: Any?): Boolean =
++        other is IndexedQualifierMap<*, *> && values == other.values
++
++    override fun hashCode(): Int = hash.value
++
++    companion object {
++        private fun <Q : SelfQualifier<Q>, I : WithQualifiers<Q, I>> buildIndex(
++            values: TreapMap<TACSymbol.Var, I>,
++            references: (Q) -> Iterable<TACSymbol.Var>
++        ): TreapMap<TACSymbol.Var, TreapSet<TACSymbol.Var>> {
++            var index = treapMapOf<TACSymbol.Var, TreapSet<TACSymbol.Var>>()
++            for ((owner, value) in values) {
++                for (v in value.qual.flatMap(references).toSet()) {
++                    index = index.put(v, (index[v] ?: treapSetOf()) + owner)
++                }
++            }
++            return index
++        }
++    }
++}
++
++/** Exhaustive on the sealed qualifier hierarchy; constants are not variables. */
++fun SimpleIntQualifier.referencedVariables(): List<TACSymbol.Var> = when (this) {
++    is SimpleIntQualifier.Condition -> listOfNotNull(op1 as? TACSymbol.Var, op2 as? TACSymbol.Var)
++    is SimpleIntQualifier.LogicalConnective -> listOf(op1, op2)
++    is SimpleIntQualifier.MultipleOf -> emptyList()
++    is SimpleIntQualifier.MustEqual -> listOf(other)
++    is SimpleIntQualifier.ModularUpperBound -> listOfNotNull(other as? TACSymbol.Var)
++}
+diff --git a/src/main/kotlin/analysis/numeric/QualifierManager.kt b/src/main/kotlin/analysis/numeric/QualifierManager.kt
+index 7a7427cf..fd234ae5 100644
+--- a/src/main/kotlin/analysis/numeric/QualifierManager.kt
++++ b/src/main/kotlin/analysis/numeric/QualifierManager.kt
+@@ -39,7 +39,7 @@ abstract class QualifierManager<Q: SelfQualifier<Q>, I: WithQualifiers<Q, I>, S>
+                 it.saturateWith(equiv)
+             }
+         }
+-        return mapValues(s) { v: TACSymbol.Var, i: I ->
++        return mapKilledValues(s, lhs, lhsEquiv) mapValues@{ v: TACSymbol.Var, i: I ->
+             if(v == lhs) {
+                 i
+             } else {
+@@ -81,6 +81,14 @@ abstract class QualifierManager<Q: SelfQualifier<Q>, I: WithQualifiers<Q, I>, S>
+         }
+     }
+ 
++    /** Override only when the state has a complete reverse qualifier index. */
++    protected open fun mapKilledValues(
++        s: S,
++        lhs: TACSymbol.Var,
++        lhsEquiv: Set<TACSymbol.Var>,
++        mapper: (TACSymbol.Var, I) -> I
++    ): S = mapValues(s, mapper)
++
+     private fun mkEquiv(where: CmdPointer, lhs: TACSymbol.Var): Pair<Set<TACSymbol.Var>, (TACSymbol.Var) -> Set<TACSymbol.Var>> {
+         val lhsEquiv = me?.let { it.equivBefore(where, lhs) - lhs }.orEmpty()
+         val equiv = { v: TACSymbol.Var ->
+diff --git a/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedInt.kt b/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedInt.kt
+index d683d20d..d8845918 100644
+--- a/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedInt.kt
++++ b/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedInt.kt
+@@ -34,11 +34,26 @@ data class SimpleQualifiedInt(override val x: IntValue, override val qual: Set<S
+     fun meet(o: SimpleQualifiedInt): SimpleQualifiedInt =
+         reduce(x.withLowerBound(o.x.lb).withUpperBound(o.x.ub), qual + o.qual)
+ 
++    /** Marks instances known to be fixed points of [reduce]; not part of equality, a racy false only recomputes. */
++    @Suppress("DataClassShouldBeImmutable")
++    private var isReduced = false
++
++    /** Returns this very instance when already reduced, so treap updates can share the unchanged entries. */
+     fun reduce(): SimpleQualifiedInt {
+-        return reduce(x, qual)
++        if (isReduced) {
++            return this
++        }
++        val bounded = upperBoundFromQuals(qual)?.let { x.withUpperBound(it) } ?: x
++        val result = if (bounded === x) { this } else { SimpleQualifiedInt(bounded, qual) }
++        result.isReduced = true
++        return result
+     }
+ 
+     fun join(o: SimpleQualifiedInt, widen: Boolean = false): SimpleQualifiedInt {
++        // IntValue join and widen return an identical operand unchanged, and q intersect q = q.
++        if (o === this) {
++            return reduce()
++        }
+         val x = if (widen) { x.widen(o.x) } else { x.join(o.x) }
+         val qs = qual.intersect(o.qual)
+         return reduce(x, qs)
+@@ -75,9 +90,16 @@ data class SimpleQualifiedInt(override val x: IntValue, override val qual: Set<S
+             }?.letIf(q.strong) {
+                 it - BigInteger.ONE
+             }
+-        return qual.filterIsInstance<SimpleIntQualifier.ModularUpperBound>()
+-            .mapNotNull(::extractValue)
+-            .minOrNull()
++        var min: BigInteger? = null
++        for (q in qual) {
++            if (q is SimpleIntQualifier.ModularUpperBound) {
++                val bound = extractValue(q)
++                if (bound != null && (min == null || bound < min)) {
++                    min = bound
++                }
++            }
++        }
++        return min
+     }
+ 
+     private fun upperBoundFromQuals(
+diff --git a/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntExpressionInterpreter.kt b/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntExpressionInterpreter.kt
+index f26cae9f..2d51d042 100644
+--- a/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntExpressionInterpreter.kt
++++ b/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntExpressionInterpreter.kt
+@@ -64,5 +64,5 @@ open class SimpleQualifiedIntExpressionInterpreter<W>: NonRelationalExpressionIn
+         input: SimpleQualifiedIntState,
+         whole: W,
+         wrapped: LTACCmd
+-    ) = toStep.copy(toStep.s.put(lhs, newValue))
++    ) = toStep.put(lhs, newValue)
+ }
+diff --git a/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntQualifierManager.kt b/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntQualifierManager.kt
+index bd39541c..2d08b969 100644
+--- a/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntQualifierManager.kt
++++ b/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntQualifierManager.kt
+@@ -21,7 +21,6 @@ import analysis.CmdPointer
+ import analysis.dataflow.IMustEqualsAnalysis
+ import analysis.numeric.QualifierManager
+ import analysis.numeric.SimpleIntQualifier
+-import com.certora.collect.minus
+ import vc.data.TACSymbol
+ 
+ open class SimpleQualifiedIntQualifierManager(me: IMustEqualsAnalysis? = null) :
+@@ -30,10 +29,17 @@ open class SimpleQualifiedIntQualifierManager(me: IMustEqualsAnalysis? = null) :
+         return s.copy(s.s.updateValues(transform = mapper))
+     }
+ 
++    override fun mapKilledValues(
++        s: SimpleQualifiedIntState,
++        lhs: TACSymbol.Var,
++        lhsEquiv: Set<TACSymbol.Var>,
++        mapper: (TACSymbol.Var, SimpleQualifiedInt) -> SimpleQualifiedInt
++    ): SimpleQualifiedIntState = s.mapKilledValues(lhs, lhsEquiv, mapper)
++
+     override fun assignVar(toStep: SimpleQualifiedIntState, lhs: TACSymbol.Var, toWrite: SimpleQualifiedInt, where: CmdPointer): SimpleQualifiedIntState {
+         if(toWrite == SimpleQualifiedInt.nondet) {
+-            return toStep.copy(toStep.s - lhs)
++            return toStep.remove(lhs)
+         }
+-        return toStep.copy(toStep.s.put(lhs, toWrite))
++        return toStep.put(lhs, toWrite)
+     }
+ }
+diff --git a/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntState.kt b/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntState.kt
+index 36eebfeb..d441f784 100644
+--- a/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntState.kt
++++ b/src/main/kotlin/analysis/numeric/simplequalifiedint/SimpleQualifiedIntState.kt
+@@ -17,13 +17,50 @@
+ 
+ package analysis.numeric.simplequalifiedint
+ 
++import analysis.numeric.IndexedQualifierMap
++import analysis.numeric.SimpleIntQualifier
++import analysis.numeric.referencedVariables
+ import analysis.numeric.IntValue
+ import com.certora.collect.TreapMap
+ import datastructures.stdcollections.setOf
+ import vc.data.TACExpr
+ import vc.data.TACSymbol
+ 
+-data class SimpleQualifiedIntState(val s: TreapMap<TACSymbol.Var, SimpleQualifiedInt>) {
++class SimpleQualifiedIntState private constructor(
++    private val indexed: IndexedQualifierMap<SimpleIntQualifier, SimpleQualifiedInt>
++) {
++    constructor(s: TreapMap<TACSymbol.Var, SimpleQualifiedInt>) :
++        this(IndexedQualifierMap(s, SimpleIntQualifier::referencedVariables))
++
++    val s: TreapMap<TACSymbol.Var, SimpleQualifiedInt> get() = indexed.values
++
++    fun copy(s: TreapMap<TACSymbol.Var, SimpleQualifiedInt> = this.s): SimpleQualifiedIntState =
++        if (s === this.s) { this } else { SimpleQualifiedIntState(indexed.withValues(s)) }
++
++    operator fun component1(): TreapMap<TACSymbol.Var, SimpleQualifiedInt> = s
++    override fun equals(other: Any?): Boolean = other is SimpleQualifiedIntState && s == other.s
++    override fun hashCode(): Int = indexed.hashCode()
++    override fun toString(): String = "SimpleQualifiedIntState(s=$s)"
++
++    fun parallelUpdateValues(transform: (SimpleQualifiedInt) -> SimpleQualifiedInt): SimpleQualifiedIntState =
++        indexed.parallelUpdateValues(transform).let { if (it === indexed) { this } else { SimpleQualifiedIntState(it) } }
++
++    fun retainAllValues(keep: (SimpleQualifiedInt) -> Boolean): SimpleQualifiedIntState =
++        indexed.retainAllValues(keep).let { if (it === indexed) { this } else { SimpleQualifiedIntState(it) } }
++
++    fun put(owner: TACSymbol.Var, value: SimpleQualifiedInt): SimpleQualifiedIntState =
++        SimpleQualifiedIntState(indexed.put(owner, value))
++
++    fun remove(owner: TACSymbol.Var): SimpleQualifiedIntState =
++        SimpleQualifiedIntState(indexed - owner)
++
++    fun mapKilledValues(
++        lhs: TACSymbol.Var,
++        lhsEquiv: Set<TACSymbol.Var>,
++        mapper: (TACSymbol.Var, SimpleQualifiedInt) -> SimpleQualifiedInt
++    ): SimpleQualifiedIntState =
++        SimpleQualifiedIntState(indexed.mapKilledValues(lhs, lhsEquiv, mapper))
++
+     fun interpret(e: TACExpr): SimpleQualifiedInt? =
+         (e as? TACExpr.Sym)?.let {
+             interpret(it.s)
+@@ -35,7 +72,7 @@ data class SimpleQualifiedIntState(val s: TreapMap<TACSymbol.Var, SimpleQualifie
+             is TACSymbol.Var -> s[o] ?: SimpleQualifiedInt.nondet
+         }
+ 
+-    fun join(other: SimpleQualifiedIntState, widen: Boolean = false): SimpleQualifiedIntState = this.s.parallelIntersect(other.s) { _, v1, v2 ->
+-        v1.join(v2, widen)
+-    }.let(::SimpleQualifiedIntState)
++    fun join(other: SimpleQualifiedIntState, widen: Boolean = false): SimpleQualifiedIntState =
++        indexed.parallelIntersect(other.s) { v1, v2 -> v1.join(v2, widen) }
++            .let { if (it === indexed) { this } else { SimpleQualifiedIntState(it) } }
+ }
+diff --git a/src/main/kotlin/analysis/numeric/simplequalifiedint/StatementInterpreter.kt b/src/main/kotlin/analysis/numeric/simplequalifiedint/StatementInterpreter.kt
+index 5fb730a0..8ae65908 100644
+--- a/src/main/kotlin/analysis/numeric/simplequalifiedint/StatementInterpreter.kt
++++ b/src/main/kotlin/analysis/numeric/simplequalifiedint/StatementInterpreter.kt
+@@ -23,7 +23,6 @@ import analysis.LTACCmdView
+ import analysis.numeric.AbstractStatementInterpreter
+ import analysis.numeric.BoundedQIntPropagationSemantics
+ import analysis.numeric.SimpleIntQualifier
+-import com.certora.collect.minus
+ import vc.data.TACCmd
+ import vc.data.TACExpr
+ import vc.data.TACSymbol
+@@ -35,7 +34,7 @@ open class StatementInterpreter<W>(
+     val expressionInterpreter: SimpleQualifiedIntExpressionInterpreter<W>
+ ): AbstractStatementInterpreter<SimpleQualifiedIntState, W>() {
+         override fun forget(lhs: TACSymbol.Var, toStep: SimpleQualifiedIntState, input: SimpleQualifiedIntState, whole: W, l: LTACCmd) =
+-            toStep.copy(toStep.s - lhs)
++            toStep.remove(lhs)
+ 
+         override fun stepCommand(l: LTACCmd, toStep: SimpleQualifiedIntState, input: SimpleQualifiedIntState, whole: W): SimpleQualifiedIntState {
+             return super.stepCommand(l, toStep, input, whole).let { s ->
+diff --git a/src/main/kotlin/analysis/opt/inliner/Inlinee.kt b/src/main/kotlin/analysis/opt/inliner/Inlinee.kt
+index 31a9f814..c3bf32fa 100644
+--- a/src/main/kotlin/analysis/opt/inliner/Inlinee.kt
++++ b/src/main/kotlin/analysis/opt/inliner/Inlinee.kt
+@@ -134,24 +134,56 @@ sealed interface Inlinee {
+     }
+ 
+ 
+-    data class Mapping(val map: TreapMap<Term, Term>) : Inlinee {
++    /**
++     * [widths] holds the byte width of entries written by a sized access (wasm): such an entry covers only
++     * `[key, key + width)`, so a write anywhere in it erases it and a wider read cannot use it.
++     */
++    data class Mapping(val map: TreapMap<Term, Term>, val widths: TreapMap<Term, Int> = treapMapOf()) : Inlinee {
+ 
+         constructor(key: Term, value: Term) : this(treapMapOf(key to value))
+ 
+         companion object {
+             val NoInfoMap = Mapping(treapMapOf())
++
++            /** What a sized access assumes of an entry whose width it does not know. */
++            private const val UNSIZED_WIDTH = 32
+         }
+ 
+         fun isEmpty() = map.isEmpty()
+ 
+-        operator fun get(index: Term) = map[index]
++        /** An unsized read (EVM word, or a wasm byte select) only uses unsized entries. */
++        operator fun get(index: Term) = map[index]?.takeIf { index !in widths }
++
++        /** The value of a [width]-byte read at [index]: an entry at least that wide, narrowed by the reader. */
++        fun get(index: Term, width: Int) = map[index]?.takeIf { widths[index].let { w -> w != null && w >= width } }
++
++        fun widthOf(key: Term) = widths[key] ?: UNSIZED_WIDTH
++
++        fun isSized(key: Term) = key in widths
+ 
+         /** Keeps only pairs that are the same in the two mappings */
+-        infix fun join(other: Mapping) = Mapping(
+-            map.merge(other.map) { _, v1, v2 ->
+-                v1.takeIf { v1 == v2 }
++        infix fun join(other: Mapping): Mapping {
++            val joined = map.merge(other.map) { k, v1, v2 ->
++                v1.takeIf { v1 == v2 && widths[k] == other.widths[k] }
+             }
+-        )
++            return Mapping(joined, widths.retainAllKeys { it in joined })
++        }
++
++        /** The result of a [width]-byte write of [value] (null: unknown) at [key]. */
++        fun writeSized(key: Term, value: Term?, width: Int, eval: (TACSymbol.Var) -> Intervals): Mapping {
++            val kept = map.removeAllKeys { k ->
++                if (isSized(k) || !exactByteMaps.get()) {
++                    k.isMaybeInside(key - (widthOf(k) - 1), key + width, eval)
++                } else {
++                    k.isMaybeInside(key - (UNSIZED_WIDTH - 1), key + width, eval)
++                }
++            }
++            return if (value == null) {
++                Mapping(kept, widths.retainAllKeys { it in kept })
++            } else {
++                Mapping(kept.put(key, value), widths.retainAllKeys { it in kept }.put(key, width))
++            }
++        }
+ 
+ 
+         /**
+@@ -172,16 +204,22 @@ sealed interface Inlinee {
+                     } else {
+                         0 in (key - k).evaluate(eval)
+                     }
++                }.let { kept ->
++                    // an unsized write may cover up to a word of sized entries
++                    kept.removeAllKeys { k ->
++                        isSized(k) && k.isMaybeInside(key - (widthOf(k) - 1), key + UNSIZED_WIDTH, eval)
++                    }
+                 }.letIf(value != null) {
+                     it.put(key, value!!)
+                 }
+ 
+-            return Mapping(newMap)
++            return Mapping(newMap, widths.retainAllKeys { it in newMap && it != key })
+         }
+ 
+         /** Adds [t] to all the keys in the map */
+         fun addToKeys(t: Term) = Mapping(
+-            map.mapKeys { (k, _) -> k + t }
++            map.mapKeys { (k, _) -> k + t },
++            widths.mapKeys { (k, _) -> k + t }
+         )
+ 
+         override fun toString() =
+diff --git a/src/main/kotlin/analysis/opt/inliner/InliningCalculator.kt b/src/main/kotlin/analysis/opt/inliner/InliningCalculator.kt
+index a9f0fe07..3e2011ac 100644
+--- a/src/main/kotlin/analysis/opt/inliner/InliningCalculator.kt
++++ b/src/main/kotlin/analysis/opt/inliner/InliningCalculator.kt
+@@ -36,6 +36,7 @@ import tac.Tag
+ import utils.*
+ import utils.Color.Companion.green
+ import vc.data.*
++import wasm.impCfg.WASM_MEMORY_OP_WIDTH
+ import java.math.BigInteger
+ 
+ 
+@@ -197,30 +198,40 @@ class InliningCalculator(code: CoreTACProgram) : DagDefExprDataFlow<Inlinee>(cod
+                 // because at least some of its bytes are overwritten.
+                 // As an example, if we are copying `src[32, 32+32)` to `dst[96, 96+32)`, then a word written to
+                 // `dst[64]` is ok, but `dst[65]` has its last bit overwritten.
++                // A sized entry is erased when any of its bytes may be overwritten.
+                 val cleanedDst = with(dstMap) {
+                     val extDstOffset = dstOffset.letIf(exactByteMaps.get()) { it - 31 }
+-                    Mapping(
+-                        map.removeAllKeys {
++                    val kept = map.removeAllKeys {
++                        if (isSized(it)) {
++                            it.isMaybeInside(dstOffset - (widthOf(it) - 1), dstOffset + length, ::evalV)
++                        } else {
+                             it.isMaybeInside(extDstOffset, dstOffset + length, ::evalV)
+                         }
+-                    )
++                    }
++                    Mapping(kept, widths.retainAllKeys { it in kept })
+                 }
+ 
+                 // only what is surely in `[srcOffset, srcOffset+length)` is kept.
+                 // if `exactByteMaps` flag is on, then this range is `[srcOffset, srcOffset+length-31)`.
+                 // using the same example as above, then a word written to `src[32]` should be taken, but the last bit
+                 // of a word at `src[33]` is not copied, and so we don't take it.
++                // A sized entry is copied only when all of its bytes are.
+                 val cleanedSrc = with(srcMap) {
+                     val extLength = length.letIf(exactByteMaps.get()) { it - 31 }
+-                    Mapping(
+-                        map.retainAllKeys {
++                    val kept = map.retainAllKeys {
++                        if (isSized(it)) {
++                            it.isSurelyInside(srcOffset, srcOffset + length - (widthOf(it) - 1), ::evalV)
++                        } else {
+                             it.isSurelyInside(srcOffset, srcOffset + extLength, ::evalV)
+                         }
+-                    )
++                    }
++                    Mapping(kept, widths.retainAllKeys { it in kept })
+                 }
+ 
++                val shifted = cleanedSrc.addToKeys(dstOffset - srcOffset)
+                 return Mapping(
+-                    cleanedDst.map + cleanedSrc.addToKeys(dstOffset - srcOffset).map
++                    cleanedDst.map + shifted.map,
++                    cleanedDst.widths.retainAllKeys { it !in shifted.map } + shifted.widths
+                 )
+             }
+ 
+@@ -228,6 +239,12 @@ class InliningCalculator(code: CoreTACProgram) : DagDefExprDataFlow<Inlinee>(cod
+         }
+     }
+ 
++    private fun valueOf(s: TACSymbol, varValues: Map<TACSymbol.Var, Inlinee>): Inlinee =
++        when (s) {
++            is TACSymbol.Const -> handleConst(s.value)
++            is TACSymbol.Var -> varValues[s] ?: uninitialized(s)
++        }
++
+     /** This is just a way to dedup code... */
+     private fun handleTempExp(ptr: CmdPointer, e: TACExpr, varValues: Map<TACSymbol.Var, Inlinee>): Inlinee {
+         val values = e.getOperands().map { s ->
+@@ -248,11 +265,33 @@ class InliningCalculator(code: CoreTACProgram) : DagDefExprDataFlow<Inlinee>(cod
+     ): Inlinee =
+         when (cmd) {
+             is TACCmd.Simple.AssigningCmd.ByteStore -> with(cmd) {
+-                handleTempExp(ptr, TACExpr.Store(base.asSym(), loc.asSym(), value.asSym()), varValues)
++                val width = meta[WASM_MEMORY_OP_WIDTH]
++                if (width == null) {
++                    handleTempExp(ptr, TACExpr.Store(base.asSym(), loc.asSym(), value.asSym()), varValues)
++                } else {
++                    val m = valueOf(base, varValues)
++                    val l = valueOf(loc, varValues)
++                    if (m !is Mapping || l !is Term) {
++                        None
++                    } else {
++                        m.writeSized(l, valueOf(value, varValues) as? Term, width) { getIntervalsAtRhs(ptr, it) }
++                    }
++                }
+             }
+ 
+             is TACCmd.Simple.AssigningCmd.ByteLoad -> with(cmd) {
+-                handleTempExp(ptr, TACExpr.Select(base.asSym(), loc.asSym()), varValues)
++                val width = meta[WASM_MEMORY_OP_WIDTH]
++                if (width == null) {
++                    handleTempExp(ptr, TACExpr.Select(base.asSym(), loc.asSym()), varValues)
++                } else {
++                    val m = valueOf(base, varValues)
++                    val l = valueOf(loc, varValues)
++                    if (m !is Mapping || l !is Term) {
++                        None
++                    } else {
++                        m.get(l, width) ?: None
++                    }
++                }
+             }
+ 
+             is TACCmd.Simple.AssigningCmd.ByteStoreSingle -> {
+diff --git a/src/main/kotlin/vc/data/SimplePatchingProgram.kt b/src/main/kotlin/vc/data/SimplePatchingProgram.kt
+index c049d32d..23cf2e8c 100644
+--- a/src/main/kotlin/vc/data/SimplePatchingProgram.kt
++++ b/src/main/kotlin/vc/data/SimplePatchingProgram.kt
+@@ -24,6 +24,7 @@ import datastructures.stdcollections.*
+ import log.Logger
+ import log.LoggerTypes
+ import tac.NBId
++import utils.lazy
+ import utils.mapToSet
+ import java.util.stream.Stream
+ 
+@@ -158,6 +159,10 @@ class SimplePatchingProgram(
+         val (cmds, blockgraph) = super.toCode(empty)
+         val mutCmds = cmds.toMutableMap()
+         val mutGraph = MutableBlockGraph(blockgraph)
++        // Counted once: filtering the whole graph per appended edge was quadratic in DSA-sized patches.
++        val predecessorCounts by lazy {
++            HashMap<NBId, Int>().also { counts -> blockgraph.values.forEach { succs -> succs.forEach { counts.merge(it, 1, Int::plus) } } }
++        }
+         for ((edge, toAdd) in edgeAppendices) {
+             if (edge.src !in blockgraph) {
+                 logger.warn { "${edge.src} is no longer in the graph, but the edge to ${edge.dst} has appendix commands $toAdd" }
+@@ -185,9 +190,7 @@ class SimplePatchingProgram(
+                 /* The destination has a single predecessor (which should be src)
+                     Then just prepend to the destination block
+                  */
+-            } else if (blockgraph.filter {
+-                    edge.dst in it.value
+-                }.size == 1) {
++            } else if (predecessorCounts[edge.dst] == 1) {
+                 mutCmds[edge.dst] = toAdd + (mutCmds[edge.dst]
+                     ?: throw IllegalStateException("The destination block ${edge.dst} has no commands"))
+             } else {
+diff --git a/src/main/kotlin/wasm/analysis/ConstantArrayInitializationRewriter.kt b/src/main/kotlin/wasm/analysis/ConstantArrayInitializationRewriter.kt
+index 58fbf719..a468268a 100644
+--- a/src/main/kotlin/wasm/analysis/ConstantArrayInitializationRewriter.kt
++++ b/src/main/kotlin/wasm/analysis/ConstantArrayInitializationRewriter.kt
+@@ -25,6 +25,7 @@ import tac.*
+ import tac.generation.*
+ import utils.*
+ import vc.data.*
++import wasm.impCfg.WASM_MEMORY_OP_WIDTH
+ import java.math.BigInteger
+ import java.util.stream.Collectors
+ 
+@@ -100,7 +101,7 @@ object ConstantArrayInitializationRewriter {
+                         ) { i ->
+                             ite(
+                                 i = (i[0] mod init.stride.asTACExpr) eq BigInteger.ZERO.asTACExpr,
+-                                t = init.v,
++                                t = init.width?.let { init.v mod BigInteger.TWO.pow(8 * it).asTACExpr } ?: init.v,
+                                 e = unconstrained(Tag.Bit256)
+                             )
+                         },
+@@ -116,7 +117,8 @@ object ConstantArrayInitializationRewriter {
+                         dstOffset = startLoc,
+                         srcOffset = BigInteger.ZERO.asTACSymbol(),
+                         length = (init.stride * init.iterations).asTACSymbol(),
+-                        meta = init.stride.toIntOrNull()?.let { MetaMap(LONG_COPY_STRIDE to it) } ?: MetaMap()
++                        meta = (init.stride.toIntOrNull()?.let { MetaMap(LONG_COPY_STRIDE to it) } ?: MetaMap()) +
++                            (init.width?.let { MetaMap(WASM_MEMORY_OP_WIDTH to it) } ?: MetaMap())
+                     )
+                     patching.replace(ptr) { _ ->
+                         const.cmds +
+diff --git a/src/main/kotlin/wasm/analysis/ConstantArrayInitializationSummarizer.kt b/src/main/kotlin/wasm/analysis/ConstantArrayInitializationSummarizer.kt
+index 3f456c3f..76715c4d 100644
+--- a/src/main/kotlin/wasm/analysis/ConstantArrayInitializationSummarizer.kt
++++ b/src/main/kotlin/wasm/analysis/ConstantArrayInitializationSummarizer.kt
+@@ -37,6 +37,7 @@ import tac.NBId
+ import utils.*
+ import vc.data.*
+ import vc.data.tacexprutil.*
++import wasm.impCfg.WASM_MEMORY_OP_WIDTH
+ import java.math.BigInteger
+ 
+ private val logger = Logger(LoggerTypes.WASM)
+@@ -323,6 +324,16 @@ object ConstantArrayInitializationSummarizer {
+                 return null
+             }
+ 
++            // A store narrower than the stride leaves the rest of each element alone; the copy must too.
++            val store = l.body.flatMap { g.elab(it).commands }
++                .mapNotNull { it.cmd as? TACCmd.Simple.AssigningCmd.ByteStore }
++                .singleOrNull { it.base == TACKeyword.MEMORY.toVar() }
++            val width = store?.meta?.get(WASM_MEMORY_OP_WIDTH)
++            if (store == null || (width != null && width.toBigInteger() > writeEvery.assumedSize)) {
++                logger.debug { "loop $l has no single memory store within its stride" }
++                return null
++            }
++
+             return ConstArrayInitSummary(
+                 iterations = length,
+                 stride = writeEvery.assumedSize,
+@@ -334,6 +345,7 @@ object ConstantArrayInitializationSummarizer {
+                 elementIndex = offsetVar,
+                 constantOffset = constOffsetForSummary,
+                 v = writeEvery.write.value,
++                width = width,
+             )
+         }
+     }
+@@ -363,6 +375,7 @@ data class ConstArrayInitSummary(
+     override val summarizedBlocks: Set<NBId>,
+     override val originalBlockStart: NBId,
+     override val skipTarget: NBId,
++    val width: Int? = null,
+ ): ConditionalBlockSummary {
+ 
+     /**
+diff --git a/src/main/kotlin/wasm/analysis/intervals/IntervalAnalysis.kt b/src/main/kotlin/wasm/analysis/intervals/IntervalAnalysis.kt
+index b261400f..6f14eb02 100644
+--- a/src/main/kotlin/wasm/analysis/intervals/IntervalAnalysis.kt
++++ b/src/main/kotlin/wasm/analysis/intervals/IntervalAnalysis.kt
+@@ -86,7 +86,7 @@ class IntervalAnalysis private constructor(
+                 state.interpret(s)
+ 
+             override fun applyInvariants(state: SimpleQualifiedIntState, invariants: Map<TACSymbol.Var, SimpleQualifiedInt>): SimpleQualifiedIntState =
+-                SimpleQualifiedIntState(state.s.merge(invariants) { _, l, r -> r ?: l })
++                state.copy(state.s.merge(invariants) { _, l, r -> r ?: l })
+         }
+ 
+     init {
+@@ -110,20 +110,16 @@ class IntervalAnalysis private constructor(
+     ): SimpleQualifiedIntState? = interpreter.propagate(cmd, s, pc)
+         // [cmd] is in the successor block
+         ?.let { propagated -> interpreter.retainLive(propagated, liveBefore(cmd.ptr.block)) }
+-        ?.s
+-        ?.parallelUpdateValues { _, av -> av.reduce() }
+-        ?.let(::SimpleQualifiedIntState)
++        ?.parallelUpdateValues(SimpleQualifiedInt::reduce)
+ 
+     override fun joinOp(
+         pre: SimpleQualifiedIntState,
+         new: SimpleQualifiedIntState,
+         widen: Boolean
+     ): SimpleQualifiedIntState = pre.join(new, widen)
+-        .s
+         .retainAllValues { it != SimpleQualifiedInt.nondet }
+-        .let(::SimpleQualifiedIntState)
+ 
+     override fun prepareBlockOut(s: SimpleQualifiedIntState): SimpleQualifiedIntState {
+-        return SimpleQualifiedIntState(s.s.retainAllValues { it != SimpleQualifiedInt.nondet })
++        return s.retainAllValues { it != SimpleQualifiedInt.nondet }
+     }
+ }
+diff --git a/src/main/kotlin/wasm/analysis/intervals/IntervalInterpreter.kt b/src/main/kotlin/wasm/analysis/intervals/IntervalInterpreter.kt
+index af7299d9..6e06902d 100644
+--- a/src/main/kotlin/wasm/analysis/intervals/IntervalInterpreter.kt
++++ b/src/main/kotlin/wasm/analysis/intervals/IntervalInterpreter.kt
+@@ -76,10 +76,11 @@ class IntervalInterpreter(
+                             TACKeyword.SOROBAN_VEC_MAPPINGS.toVar(),
+                             TACKeyword.SOROBAN_MAP_MAPPINGS.toVar() -> {
+                                 val v = IntValue(BigInteger.ZERO, MASK_SIZE(8 * Val.sizeInBytes))
+-                                toStep.copy(toStep.s.updateEntry(lhs, v) { old, n ->
+-                                    old?.copy(x = old.x.withLowerBound(n.x.lb).withUpperBound(n.x.ub))
+-                                        ?: SimpleQualifiedInt(n)
+-                                })
++                                val old = toStep.s[lhs]
++                                toStep.put(lhs,
++                                    old?.copy(x = old.x.withLowerBound(v.lb).withUpperBound(v.ub))
++                                        ?: SimpleQualifiedInt(v)
++                                )
+                             }
+ 
+                             else -> s
+@@ -208,7 +209,7 @@ class IntervalInterpreter(
+                                         )
+                                     )
+                                 )
+-                                return SimpleQualifiedIntState(s.s + (summ.out to result))
++                                return s.put(summ.out, result)
+                             }
+                         }
+                         return s
+diff --git a/src/main/kotlin/wasm/host/soroban/SorobanHost.kt b/src/main/kotlin/wasm/host/soroban/SorobanHost.kt
+index 74369a1b..57f31db1 100644
+--- a/src/main/kotlin/wasm/host/soroban/SorobanHost.kt
++++ b/src/main/kotlin/wasm/host/soroban/SorobanHost.kt
+@@ -68,7 +68,7 @@ object SorobanHost : WasmHost {
+     override fun applyOptimizations(tac: CoreTACProgram.Linear, wasm: WasmProgram) =
+         tac
+         .mapIfAllowed(CoreToCoreTransformer(ReportTypes.OPTIMIZE) { ConstantPropagator.propagateConstants(it, setOf()) })
+-        .mapIfAllowed(CoreToCoreTransformer(ReportTypes.OPTIMIZE_SOROBAN_MEMORY) { optimizeSorobanMemory(it) })
++        .map(CoreToCoreTransformer(ReportTypes.OPTIMIZE_SOROBAN_MEMORY) { optimizeSorobanMemory(it) })
+         .mapIfAllowed(CoreToCoreTransformer(ReportTypes.INTERVALS_OPTIMIZE, IntervalBasedExprSimplifier::analyze))
+         .mapIfAllowed(CoreToCoreTransformer(ReportTypes.WASM_PROPAGATE_REVERT_CONDITIONS, PropagateRevertConditions::transform))
+         .mapIfAllowed(CoreToCoreTransformer(ReportTypes.CANONICALIZE_SCALARSET, CanonicalizeObjectValAllocations::canonicalize))
+diff --git a/src/main/kotlin/wasm/host/soroban/analysis/ScalarSetInference.kt b/src/main/kotlin/wasm/host/soroban/analysis/ScalarSetInference.kt
+index c82cc271..7177b5bf 100644
+--- a/src/main/kotlin/wasm/host/soroban/analysis/ScalarSetInference.kt
++++ b/src/main/kotlin/wasm/host/soroban/analysis/ScalarSetInference.kt
+@@ -237,6 +237,19 @@ class ScalarSetTypeInference(
+     ) {
+         operator fun get(x: TACSymbol.Var): PartitionedType =
+             g[x] ?: `impossible!`
++
++        /** The partitioned entries of [g] by partitioning variable, each with its position in [g]'s iteration order. */
++        val partitionedBy: Map<TACSymbol.Var, List<IndexedValue<Pair<TACSymbol.Var, PartitionedType.Partitioned>>>> by lazy {
++            val byVar = mutableMapOf<TACSymbol.Var, MutableList<IndexedValue<Pair<TACSymbol.Var, PartitionedType.Partitioned>>>>()
++            var position = 0
++            g.forEachEntry { (y, t) ->
++                if (t is PartitionedType.Partitioned) {
++                    byVar.getOrPut(t.c) { mutableListOf() }.add(IndexedValue(position, y to t))
++                }
++                position++
++            }
++            byVar
++        }
+     }
+ 
+     private fun freshBase() = freshCtr++.let(BaseType::TyVar)
+@@ -252,12 +265,17 @@ class ScalarSetTypeInference(
+             Base(freshBase())
+     }
+ 
++    // Same constraints in the same order as a scan of ctx.g, without visiting every variable at every command.
+     private fun frame(where: CmdPointer, ctx: TypeContext, modified: Collection<TACSymbol.Var>) {
+-        ctx.g.forEachEntry { (y, t) ->
+-            if (y !in modified && t is PartitionedType.Partitioned && t.c in modified) {
+-               assignConstraint(where, t, t)
++        modified.toSet()
++            .flatMap { ctx.partitionedBy[it].orEmpty() }
++            .sortedBy { it.index }
++            .forEach { (_, entry) ->
++                val (y, t) = entry
++                if (y !in modified) {
++                    assignConstraint(where, t, t)
++                }
+             }
+-        }
+     }
+ 
+     private fun consGenStmt(ctx: TypeContext, lcmd: LTACCmd) {
+@@ -287,7 +305,8 @@ class ScalarSetTypeInference(
+                 consGenHavoc(ctx, where, cmd)
+ 
+             is TACCmd.Simple.AssigningCmd.AssignExpCmd -> {
+-                setTagMatcher.queryFrom(lcmd.narrow()).toNullableResult()?.let { match ->
++                // A constant outside Int range is no Val tag: composed memory pieces can take this shape too.
++                setTagMatcher.queryFrom(lcmd.narrow()).toNullableResult()?.takeIf { it.second.toIntOrNull() != null }?.let { match ->
+                     val (v, shift) = match.first
+                     val tag = match.second.safeAsInt()
+                     if (shift < 8.toBigInteger()) {
+diff --git a/src/main/kotlin/wasm/host/soroban/analysis/ValTagAnalysis.kt b/src/main/kotlin/wasm/host/soroban/analysis/ValTagAnalysis.kt
+index 4b1461e9..2ec8fc45 100644
+--- a/src/main/kotlin/wasm/host/soroban/analysis/ValTagAnalysis.kt
++++ b/src/main/kotlin/wasm/host/soroban/analysis/ValTagAnalysis.kt
+@@ -51,7 +51,7 @@ class ValTagAnalysis private constructor(val graph: TACCommandGraph) {
+      * @return the set of variables `x` that are equal to the tag of [s]
+      */
+     fun eqTagsOf(where: CmdPointer, s: TACSymbol): Set<TACSymbol.Var>? =
+-        stateAt(where)?.keysMatching { _, v -> v.tagsOf.any { it.x == s } }?.toSet()
++        stateAt(where)?.values?.keysMatching { _, v -> v.tagsOf.any { it.x == s } }?.toSet()
+ 
+     /**
+      * @return the set of possible tags of [s] at [where], or [null] if unknown
+@@ -59,7 +59,7 @@ class ValTagAnalysis private constructor(val graph: TACCommandGraph) {
+     fun tagSet(where: CmdPointer, s: TACSymbol): Set<Val.Tag>? =
+         stateAt(where)?.let { state ->
+             // Return the intersection of all 'tag witnesses' for s
+-            val tagsOfS = state.filterValues { it.tagsOf.any { it.x == s } }.values
++            val tagsOfS = state.values.filterValues { it.tagsOf.any { it.x == s } }.values
+ 
+             tagsOfS
+                 .mapNotNull { it.x.tags }
+@@ -84,7 +84,7 @@ class ValTagAnalysis private constructor(val graph: TACCommandGraph) {
+ 
+     init {
+         graph.rootBlocks.forEach {
+-            inState[it.id] = treapMapOf()
++            inState[it.id] = valTagDomain(treapMapOf())
+         }
+         (object : StatefulWorklistIteration<NBId, Unit, Unit>() {
+             override val scheduler = graph.cache.naturalBlockScheduler
+@@ -121,15 +121,15 @@ class ValTagAnalysis private constructor(val graph: TACCommandGraph) {
+                 nxt.add(succ)
+             } else {
+                 val prev = inState[succ]!!
+-                val joined = prev.parallelMerge(propagated) { _, v1, v2 ->
++                val joined = prev.values.parallelMerge(propagated.values) { _, v1, v2 ->
+                     if (v1 == null || v2 == null) {
+                         ValTagValueDomain.nondet
+                     } else {
+                         v1.join(v2)
+                     }
+                 }
+-                if (joined != prev) {
+-                    inState[succ] = joined
++                if (joined != prev.values) {
++                    inState[succ] = valTagDomain(joined)
+                     nxt.add(succ)
+                 }
+             }
+@@ -140,7 +140,16 @@ class ValTagAnalysis private constructor(val graph: TACCommandGraph) {
+ 
+ }
+ 
+-private typealias ValTagDomain = TreapMap<TACSymbol.Var, ValTagValueDomain>
++private typealias ValTagDomain = IndexedQualifierMap<ValTagQualifier, ValTagValueDomain>
++
++private fun valTagDomain(values: TreapMap<TACSymbol.Var, ValTagValueDomain>): ValTagDomain =
++    IndexedQualifierMap(values) { q ->
++        when (q) {
++            is ValTagQualifier.TagOf -> listOf(q.x)
++            is ValTagQualifier.Condition -> q.c.referencedVariables()
++            is ValTagQualifier.LogicalConnective -> q.lc.referencedVariables()
++        }
++    }
+ 
+ /**
+  * @param [x] a set of tags
+@@ -278,9 +287,16 @@ private class AbstractInterpreter(val me: IMustEqualsAnalysis): AbstractAbstract
+             s: ValTagDomain,
+             mapper: (TACSymbol.Var, ValTagValueDomain) -> ValTagValueDomain
+         ): ValTagDomain {
+-            return s.mapValues { mapper(it.key, it.value)}
++            return valTagDomain(s.values.updateValues(transform = mapper))
+         }
+ 
++        override fun mapKilledValues(
++            s: ValTagDomain,
++            lhs: TACSymbol.Var,
++            lhsEquiv: Set<TACSymbol.Var>,
++            mapper: (TACSymbol.Var, ValTagValueDomain) -> ValTagValueDomain
++        ): ValTagDomain = s.mapKilledValues(lhs, lhsEquiv, mapper)
++
+         override fun assignVar(
+             toStep: ValTagDomain,
+             lhs: TACSymbol.Var,
+diff --git a/src/main/kotlin/wasm/host/soroban/modules/ContextModuleImpl.kt b/src/main/kotlin/wasm/host/soroban/modules/ContextModuleImpl.kt
+index 2e8f607e..c94c5ba4 100644
+--- a/src/main/kotlin/wasm/host/soroban/modules/ContextModuleImpl.kt
++++ b/src/main/kotlin/wasm/host/soroban/modules/ContextModuleImpl.kt
+@@ -71,23 +71,47 @@ internal object ContextModuleImpl : ModuleImpl() {
+         assign(dest) { TACKeyword.SOROBAN_MAX_LIVE_UNTIL_LEDGER.toVar().asSym() }
+ 
+     /**
+-        Compares two vals for equality.  This is a structural comparison, so we compare digests rather than comparing
+-        the vals directly.  We do not support ordering semantics at this time; unequal vals result in a nondet result
+-        of 1 or -1.
++        Compares two vals structurally. I256 vals have precise signed ordering semantics; other vals are compared for
++        equality using their digests, while their ordering remains nondeterministic.
+      */
+     private fun compareObjects(retVar: TACSymbol.Var, obj1: TACSymbol, obj2: TACSymbol) =
+-        Val.withDigest(obj1.asSym()) { obj1Digest ->
+-            Val.withDigest(obj2.asSym()) { obj2Digest ->
+-                mergeMany(
+-                    assignHavoc(retVar),
+-                    assume {
+-                        ((obj1Digest eq obj2Digest) implies (retVar.asSym() eq 0.asTACExpr)) and (
+-                            (obj1Digest neq obj2Digest) implies (
+-                                (retVar.asSym() eq 1.asTACExpr) or (retVar.asSym() eq I64_MINUS_ONE)
+-                            )
++        TACKeyword.TMP(Tag.Bit256, "!obj1I256Value").let { obj1I256Value ->
++            TACKeyword.TMP(Tag.Bit256, "!obj2I256Value").let { obj2I256Value ->
++                Val.withDigest(obj1.asSym()) { obj1Digest ->
++                    Val.withDigest(obj2.asSym()) { obj2Digest ->
++                        mergeMany(
++                            IntType.I256.decodeVal(obj1I256Value, obj1.asSym()),
++                            IntType.I256.decodeVal(obj2I256Value, obj2.asSym()),
++                            assignHavoc(retVar),
++                            assume {
++                                val obj1IsI256 = Val.hasTag(obj1.asSym(), Val.Tag.I256Small) or
++                                    Val.hasTag(obj1.asSym(), Val.Tag.I256Object)
++                                val obj2IsI256 = Val.hasTag(obj2.asSym(), Val.Tag.I256Small) or
++                                    Val.hasTag(obj2.asSym(), Val.Tag.I256Object)
++                                val bothAreI256 = obj1IsI256 and obj2IsI256
++                                val i256Comparison = ite(
++                                    i = obj1I256Value.asSym() eq obj2I256Value.asSym(),
++                                    t = 0.asTACExpr,
++                                    e = ite(
++                                        i = obj1I256Value.asSym() sLt obj2I256Value.asSym(),
++                                        t = I64_MINUS_ONE,
++                                        e = 1.asTACExpr
++                                    )
++                                )
++                                val digestComparison =
++                                    ((obj1Digest eq obj2Digest) implies (retVar.asSym() eq 0.asTACExpr)) and (
++                                        (obj1Digest neq obj2Digest) implies (
++                                            (retVar.asSym() eq 1.asTACExpr) or
++                                                (retVar.asSym() eq I64_MINUS_ONE)
++                                        )
++                                    )
++
++                                (bothAreI256 implies (retVar.asSym() eq i256Comparison)) and
++                                    (not(bothAreI256) implies digestComparison)
++                            }
+                         )
+                     }
+-                )
++                }
+             }
+         }
+ 
+diff --git a/src/main/kotlin/wasm/host/soroban/modules/IntModuleImpl.kt b/src/main/kotlin/wasm/host/soroban/modules/IntModuleImpl.kt
+index f5352f49..50d7e04d 100644
+--- a/src/main/kotlin/wasm/host/soroban/modules/IntModuleImpl.kt
++++ b/src/main/kotlin/wasm/host/soroban/modules/IntModuleImpl.kt
+@@ -69,7 +69,7 @@ internal object IntModuleImpl : ModuleImpl() {
+             "i256_sub" -> subSigned(retVar!!, args[0], args[1])
+             "i256_mul" -> mulSigned(retVar!!, args[0], args[1])
+             "i256_div" -> divSigned(retVar!!, args[0], args[1])
+-            "i256_rem_euclid" -> modSigned(retVar!!, args[0], args[1])
++            "i256_rem_euclid" -> remEuclidSigned(retVar!!, args[0], args[1])
+             "i256_pow" -> null // TODO CERT-7016
+             "i256_shl" -> shlSigned(retVar!!, args[0], args[1])
+             "i256_shr" -> shrSigned(retVar!!, args[0], args[1])
+@@ -147,10 +147,22 @@ internal object IntModuleImpl : ModuleImpl() {
+             assign(dest) { a.asSym() mod b.asSym() }
+         )
+ 
+-    fun modSigned(dest: TACSymbol.Var, a: TACSymbol, b: TACSymbol) =
++    fun remEuclidSigned(dest: TACSymbol.Var, a: TACSymbol, b: TACSymbol) =
+         mergeMany(
+             Trap.assert("division by zero") { b.asSym() neq 0.asTACExpr },
+-            assign(dest) { a.asSym() sMod b.asSym() }
++            Trap.assert("overflow") { (a.asSym() neq I256_MIN) or (b.asSym() neq I256_NEGATIVE_ONE) },
++            assign(dest) {
++                val remainder = a.asSym() sMod b.asSym()
++                ite(
++                    remainder sLt 0.asTACExpr,
++                    ite(
++                        b.asSym() sLt 0.asTACExpr,
++                        remainder sub b.asSym(),
++                        remainder add b.asSym(),
++                    ),
++                    remainder,
++                )
++            }
+         )
+ 
+     fun shlUnsigned(dest: TACSymbol.Var, a: TACSymbol, b: TACSymbol) =
+diff --git a/src/main/kotlin/wasm/host/soroban/opt/SorobanMemoryOptimization.kt b/src/main/kotlin/wasm/host/soroban/opt/SorobanMemoryOptimization.kt
+index b27b26e5..1e166a09 100644
+--- a/src/main/kotlin/wasm/host/soroban/opt/SorobanMemoryOptimization.kt
++++ b/src/main/kotlin/wasm/host/soroban/opt/SorobanMemoryOptimization.kt
+@@ -17,10 +17,13 @@
+ 
+ package wasm.host.soroban.opt
+ 
++import algorithms.topologicalOrderOrNull
+ import analysis.*
+ import analysis.CommandWithRequiredDecls.Companion.mergeMany
+ import analysis.icfg.*
++import com.certora.collect.*
+ import config.*
++import datastructures.stdcollections.*
+ import instrumentation.transformers.*
+ import kotlin.streams.*
+ import log.*
+@@ -33,183 +36,248 @@ import vc.data.*
+ import vc.data.TACExprFactUntyped as expr
+ import vc.data.tacexprutil.*
+ import verifier.*
++import wasm.impCfg.WASM_MEMORY_OP_WIDTH
+ import wasm.impCfg.WasmImpCfgToTAC.MEMORY_INITIALIZATION
++import java.math.BigInteger
++import java.util.TreeMap
++import java.util.TreeSet
+ import java.util.concurrent.*
+ 
+ private val logger = Logger(LoggerTypes.WASM)
+ 
++private val memVar = TACKeyword.MEMORY.toVar()
++
+ /**
+-    Scalarizes memory accesses in the Soroban program.
++    Gives Soroban linear memory its byte semantics, scalarizing it where every access is at a static address.
+ 
+     Soroban programs typically do not have a dynamic memory allocator.  Nor do they typically use mutable pointers.
+     Dynamic data structures are typically maintained by the host environment.  The only mutable pointer value we are
+     likely to encounter is the stack pointer, whose value at any given point in the inlined, unrolled program is static.
+-
+     Given this observation, we expect to be able to determine the locations of all memory accesses statically, and thus
+     we can scalarize all memory accesses, making later optimizations much more effective.
++
++    The front end emits one map entry per access address, so a value stored in pieces would read back as its last
++    piece. Here each accessed byte range is cut at every access boundary into units of at most 8 bytes, one scalar
++    each: same-width accesses keep one scalar per address, mixed-width ones extract and compose. An address may also be
++    one of a few constants (an `ite` of stack slots). Otherwise memory is lowered to one byte per map key.
+  */
+-fun optimizeSorobanMemory(code: CoreTACProgram): CoreTACProgram {
++fun optimizeSorobanMemory(code: CoreTACProgram): CoreTACProgram =
++    scalarizeSorobanMemory(code) ?: lowerSorobanMemoryToBytes(code)
++
++/**
++    Writes [value]'s low bytes into [pieces] (variable, byte length), lowest first, by div/mod so constants still fold.
++    With [assumeSum] the pieces' sum is also assumed equal to the value: over eight one-byte pieces LIA timed out (600 s)
++    deriving it from the div/mod alone, while on unit splits the assumption slowed a counterexample search from 159 s
++    to over 37 min.
++ */
++private fun splitInto(
++    pieces: List<Pair<TACSymbol.Var, Long>>,
++    value: TACExpr,
++    meta: MetaMap,
++    assumeSum: Boolean = false
++): CommandWithRequiredDecls<TACCmd.Simple> {
++    var shift = 0L
++    val defs = mutableListOf<CommandWithRequiredDecls<TACCmd.Simple>>()
++    val terms = mutableListOf<TACExpr>()
++    for ((v, len) in pieces) {
++        val at = shift
++        defs += assign(v, meta) {
++            (if (at == 0L) { value } else { value div pow256(at).asTACExpr }) mod pow256(len).asTACExpr
++        }
++        terms += if (at == 0L) { v.asSym() } else { expr { v.asSym() mul pow256(at).asTACExpr } }
++        shift += len
++    }
++    if (!assumeSum) {
++        return mergeMany(defs)
++    }
++    return mergeMany(
++        mergeMany(defs),
++        assume { terms.reduce { a, b -> a add b } eq (value mod pow256(shift).asTACExpr) }
++    )
++}
++
++/** Units never exceed a 64-bit value, so extraction and composition stay well inside 256 bits. */
++private const val MAX_UNIT_BYTES = 8L
++
++private const val MAX_ADDRESS_CHOICES = 8
++private const val MAX_ADDRESS_DEPTH = 8
++
++private fun pow256(n: Long): BigInteger = BigInteger.ONE.shiftLeft(8 * n.toInt())
++
++/** Accesses the front end and summaries leave unannotated move one 64-bit `Val`. */
++private fun TACCmd.Simple.accessWidth() = (meta[WASM_MEMORY_OP_WIDTH] ?: 8).toLong()
+ 
++/** (offset, width) of each element of a strided copy of [len] bytes. */
++private fun elements(len: Long, stride: Long, width: Long): List<Pair<Long, Long>> =
++    (0L until len step stride).map { it to minOf(width, len - it) }
++
++private sealed class Access {
++    abstract val lcmd: LTACCmd
++
++    /** [ats] are the addresses the location can hold (an `ite` of constants, e.g. a selected stack slot). */
++    class Store(override val lcmd: LTACCmd, val cmd: TACCmd.Simple.AssigningCmd.ByteStore, val ats: List<Long>, val width: Long) : Access()
++    class Load(override val lcmd: LTACCmd, val cmd: TACCmd.Simple.AssigningCmd.ByteLoad, val ats: List<Long>, val width: Long) : Access()
++    class Copy(override val lcmd: LTACCmd, val cmd: TACCmd.Simple.ByteLongCopy, val dst: Long, val src: Long, val len: Long) : Access()
++    /** Element k of the copy is the bytes at `[at + k*stride, at + k*stride + width)` of memory. */
++    class CopyOut(override val lcmd: LTACCmd, val cmd: TACCmd.Simple.ByteLongCopy, val at: Long, val len: Long, val stride: Long, val width: Long) : Access()
++    class CopyIn(override val lcmd: LTACCmd, val cmd: TACCmd.Simple.ByteLongCopy, val at: Long, val len: Long, val stride: Long, val width: Long) : Access()
++    /** `select(MEMORY, loc)` inside an expression reads one byte. */
++    class ByteReads(override val lcmd: LTACCmd, val reads: Map<TACExpr, Long>) : Access()
++}
++
++private class UnitLayoutException(msg: String) : RuntimeException(msg)
++
++private fun scalarizeSorobanMemory(code: CoreTACProgram): CoreTACProgram? {
+     // We assume this runs after constant propagation, so ExpressionSimplifier should be able to find constant values
+     // reasonably quickly.
+     val simplifier = ExpressionSimplifier(code.analysisCache.graph, trySimplifyConfluence = true)
++    val graph = code.analysisCache.graph
++
++    /**
++        Every value [v] can hold at [at] (an `ite` of stack slots, say), following its reaching definitions through
++        `ite`, add and mod; null when that is not a short list of constants.
++     */
++    fun addressChoices(v: TACSymbol, at: CmdPointer, depth: Int = 0): List<BigInteger>? {
++        fun ofExpr(e: TACExpr, where: CmdPointer): List<BigInteger>? = when (e) {
++            is TACExpr.Sym -> addressChoices(e.s, where, depth + 1)
++            is TACExpr.TernaryExp.Ite -> ofExpr(e.t, where)?.let { t -> ofExpr(e.e, where)?.let { f -> t + f } }
++            is TACExpr.Vec.Add -> e.ls.fold<TACExpr, List<BigInteger>?>(listOf(BigInteger.ZERO)) { acc, x ->
++                acc?.let { a -> ofExpr(x, where)?.let { b -> a.flatMap { u -> b.map { u + it } } } }
++            }
++            // an i32 address add wraps by its own mod
++            is TACExpr.BinOp.Mod -> e.o2.getAsConst()?.let { m -> ofExpr(e.o1, where)?.map { it.mod(m) } }
++            else -> simplifier.simplify(e, where, true).getAsConst()?.let { listOf(it) }
++        }?.distinct()?.takeIf { it.size <= MAX_ADDRESS_CHOICES }
+ 
+-    val scalars = ConcurrentHashMap<UInt, TACSymbol.Var>()
+-    fun UInt.toScalar() = scalars.computeIfAbsent(this) {
+-        TACSymbol.Var("mem0x${it.toString(16)}", Tag.Bit256)
++        simplifier.simplify(v.asSym(), at, true).getAsConst()?.let { return listOf(it) }
++        if (v !is TACSymbol.Var || depth > MAX_ADDRESS_DEPTH) {
++            return null
++        }
++        val defs = graph.cache.def.defSitesOf(v, at).takeIf { it.isNotEmpty() } ?: return null
++        return defs.fold<CmdPointer, List<BigInteger>?>(listOf()) { acc, d ->
++            val rhs = (graph.elab(d).cmd as? TACCmd.Simple.AssigningCmd.AssignExpCmd)?.rhs ?: return null
++            acc?.let { a -> ofExpr(rhs, d)?.let { a + it } }
++        }?.distinct()?.takeIf { it.size <= MAX_ADDRESS_CHOICES }
+     }
+ 
+-    val failures = ConcurrentLinkedDeque<LTACCmd>()
++    // A satisfy rule's other asserts are already assumes (WasmEntryPoint.rewriteAsserts); a failing check there would
++    // read as a witness.
++    val assertChecks = code.parallelLtacStream().anyMatch {
++        it.cmd is TACCmd.Simple.AssertCmd && TACMeta.SATISFY_ID !in it.cmd.meta
++    }
+ 
+-    val replacements = code.parallelLtacStream().mapNotNull { lcmd ->
+-        val (ptr, cmd) = lcmd
++    /**
++        Candidates from [addressChoices]'s definition search are exact only if it found every definition, so the
++        location is asserted to be one of them (assumed in a satisfy rule) instead of the last one being trusted.
++     */
++    fun checkCandidates(a: Access): CommandWithRequiredDecls<TACCmd.Simple> {
++        val (loc, ats) = when (a) {
++            is Access.Store -> a.cmd.loc to a.ats
++            is Access.Load -> a.cmd.loc to a.ats
++            else -> return CommandWithRequiredDecls()
++        }
++        if (simplifier.simplify(loc.asSym(), a.lcmd.ptr, true).getAsConst() != null) {
++            return CommandWithRequiredDecls()
++        }
++        fun TACExprFact.inCandidates() = ats.map { loc.asSym() eq it.asTACExpr }.reduce { x, y -> x or y }
++        return if (assertChecks) {
++            assert("memory address is none of ${ats.joinToString { "0x" + it.toString(16) }} from its definitions") {
++                inCandidates()
++            }
++        } else {
++            assume { inCandidates() }
++        }
++    }
+ 
++    val failures = ConcurrentLinkedDeque<LTACCmd>()
++    val accesses = code.parallelLtacStream().mapNotNull { lcmd ->
++        val (ptr, cmd) = lcmd
+         fun <T> fail(): T? {
+             failures += lcmd
+             return null
+         }
+-
+-        fun TACExpr.tryToBigInteger() = simplifier.simplify(this, ptr, true).getAsConst() ?: fail()
+-
+-        fun TACExpr.tryToUInt() = tryToBigInteger()?.toUIntOrNull() ?: fail()
+-        fun TACSymbol.tryToUInt() = this.asSym().tryToUInt()
+-
+-        fun TACExpr.tryToScalar() = tryToUInt()?.toScalar()
+-        fun TACSymbol.tryToScalar() = this.asSym().tryToScalar()
+-
+-        fun TACCmd.Simple.ByteLongCopy.tryGetStride() = meta[LONG_COPY_STRIDE] ?: fail()
+-
+-        val replacement: CommandWithRequiredDecls<TACCmd.Simple>? = if (lcmd.isMemoryAccess()) {
++        fun TACExpr.toAddr(): Long? =
++            simplifier.simplify(this, ptr, true).getAsConst()
++                ?.takeIf { it.signum() >= 0 && it.bitLength() <= 32 }?.toLong() ?: fail()
++        fun TACSymbol.toAddr() = asSym().toAddr()
++        fun TACSymbol.toAddrs(): List<Long>? =
++            addressChoices(this, ptr)
++                ?.takeIf { vs -> vs.all { it.signum() >= 0 && it.bitLength() <= 32 } }
++                ?.map { it.toLong() }
++                ?: fail()
++        val access: Access? = if (lcmd.isMemoryAccess()) {
+             when {
+-                cmd is TACCmd.Simple.AssigningCmd.ByteStore -> {
+-                    cmd.loc.tryToScalar()?.let { scalar ->
+-                        TACCmd.Simple.AssigningCmd.AssignExpCmd(scalar, cmd.value.asSym(), cmd.meta).withDecls(scalar)
+-                    }
+-                }
+-
+-                cmd is TACCmd.Simple.AssigningCmd.ByteLoad -> {
+-                    cmd.loc.tryToScalar()?.let { scalar ->
+-                        TACCmd.Simple.AssigningCmd.AssignExpCmd(cmd.lhs, scalar.asSym(), cmd.meta).withDecls(scalar)
+-                    }
+-                }
+-
+-                // For ByteLongCopy, we unroll the copy into individual scalar assignments
+-                cmd is TACCmd.Simple.ByteLongCopy -> when {
+-                    // Copying out of memory
+-                    cmd.srcBase == TACKeyword.MEMORY.toVar() && cmd.dstBase != TACKeyword.MEMORY.toVar() -> {
+-                        cmd.tryGetStride()?.let { stride ->
+-                            cmd.srcOffset.tryToUInt()?.let { srcOffset ->
+-                                cmd.length.tryToUInt()?.let { length ->
+-                                    mergeMany(
+-                                        (0U ..< length step stride).map { i ->
+-                                            val scalar = (srcOffset + i).toScalar()
+-                                            expr {
+-                                                cmd.dstOffset.asSym() add i.toLong().asTACExpr
+-                                            }.letVar { dstLoc ->
+-                                                TACCmd.Simple.AssigningCmd.ByteStore(
+-                                                    loc = dstLoc.s,
+-                                                    value = scalar,
+-                                                    base = cmd.dstBase,
+-                                                    meta = cmd.meta
+-                                                ).withDecls()
+-                                            }
+-                                        }
+-                                    )
+-                                }
++                cmd is TACCmd.Simple.AssigningCmd.ByteStore ->
++                    cmd.loc.toAddrs()?.let { Access.Store(lcmd, cmd, it, cmd.accessWidth()) }
++                cmd is TACCmd.Simple.AssigningCmd.ByteLoad ->
++                    cmd.loc.toAddrs()?.let { Access.Load(lcmd, cmd, it, cmd.accessWidth()) }
++                cmd is TACCmd.Simple.ByteLongCopy -> {
++                    val stride = cmd.meta[LONG_COPY_STRIDE]?.toLong()
++                    val width = cmd.meta[WASM_MEMORY_OP_WIDTH]?.toLong() ?: stride
++                    when {
++                        stride == null || width == null || stride <= 0 || width !in 1..stride -> fail<Access>()
++                        // Copying out of memory
++                        cmd.srcBase == memVar && cmd.dstBase != memVar ->
++                            cmd.srcOffset.toAddr()?.let { at ->
++                                cmd.length.toAddr()?.let { len -> Access.CopyOut(lcmd, cmd, at, len, stride, width) }
+                             }
+-                        }
+-                    }
+-
+-                    // Copying into memory
+-                    cmd.srcBase != TACKeyword.MEMORY.toVar() && cmd.dstBase == TACKeyword.MEMORY.toVar() -> {
+-                        cmd.tryGetStride()?.let { stride ->
+-                            cmd.dstOffset.tryToUInt()?.let { dstOffset ->
+-                                cmd.length.tryToUInt()?.let { length ->
+-                                    mergeMany(
+-                                        (0U ..< length step stride).map { i ->
+-                                            val scalar = (dstOffset + i).toScalar()
+-                                            expr {
+-                                                cmd.srcOffset.asSym() add i.toLong().asTACExpr
+-                                            }.letVar { srcLoc ->
+-                                                TACCmd.Simple.AssigningCmd.ByteLoad(
+-                                                    lhs = scalar,
+-                                                    loc = srcLoc.s,
+-                                                    base = cmd.srcBase,
+-                                                    meta = cmd.meta
+-                                                ).withDecls(scalar)
+-                                            }
+-                                        }
+-                                    )
+-                                }
++                        // Copying into memory
++                        cmd.srcBase != memVar && cmd.dstBase == memVar ->
++                            cmd.dstOffset.toAddr()?.let { at ->
++                                cmd.length.toAddr()?.let { len -> Access.CopyIn(lcmd, cmd, at, len, stride, width) }
+                             }
+-                        }
+-                    }
+-
+-                    // Copying memory to memory
+-                    cmd.srcBase == TACKeyword.MEMORY.toVar() && cmd.dstBase == TACKeyword.MEMORY.toVar() -> {
+-                        cmd.tryGetStride()?.let { stride ->
+-                            cmd.srcOffset.tryToUInt()?.let { srcOffset ->
+-                                cmd.dstOffset.tryToUInt()?.let { dstOffset ->
+-                                    cmd.length.tryToUInt()?.let { length ->
+-                                        mergeMany(
+-                                            (0U ..< length step stride).map { i ->
+-                                                val src = (srcOffset + i).toScalar()
+-                                                val dst = (dstOffset + i).toScalar()
+-                                                assign(dst) { src.asSym() }
+-                                            }
+-                                        )
++                        // Copying memory to memory
++                        cmd.srcBase == memVar && cmd.dstBase == memVar ->
++                            if (stride != 1L) {
++                                fail<Access>()
++                            } else {
++                                cmd.dstOffset.toAddr()?.let { dst ->
++                                    cmd.srcOffset.toAddr()?.let { src ->
++                                        cmd.length.toAddr()?.let { len -> Access.Copy(lcmd, cmd, dst, src, len) }
+                                     }
+                                 }
+                             }
+-                        }
++                        // Copying non-memory to non-memory, doesn't concern us
++                        else -> null
+                     }
+-
+-                    // Copying non-memory to non-memory, doesn't concern us
+-                    else -> null
+                 }
+-
+                 // Skip zero-length reads (reverts, etc)
+                 cmd is TACCmd.Simple.SingletonLongRead && cmd.length == TACSymbol.Zero -> null
+                 cmd is TACCmd.Simple.LongAccess && cmd.length == TACSymbol.Zero -> null
+-
+                 // Skip the memory init; it just havocs memory
+                 MEMORY_INITIALIZATION in cmd.meta -> null
+-
+                 // Unsupported memory access!
+-                else -> fail()
++                else -> fail<Access>()
+             }
+         } else {
+-            // Rewrite any memory access expressions in the command
++            val reads = mutableMapOf<TACExpr, Long>()
+             object : DefaultTACCmdMapper() {
+                 override val exprMapper = object : DefaultTACExprTransformer() {
+-                    // Replace select(mem, loc) with the corresponding scalar var
+                     override fun transformSelect(base: TACExpr, loc: TACExpr, tag: Tag?) =
+-                        if (base.getAs<TACExpr.Sym>()?.s == TACKeyword.MEMORY.toVar()) {
+-                            loc.tryToScalar()?.asSym() ?: loc
++                        if (base.getAs<TACExpr.Sym>()?.s == memVar) {
++                            loc.toAddr()?.let { reads[loc] = it }
++                            TACExpr.Select(base, loc, tag)
+                         } else {
+                             super.transformSelect(base, loc, tag)
+                         }
+-
+                     // Fail if we encounter TACKeyword.MEMORY outside of a select
+                     override fun transformVar(exp: TACExpr.Sym.Var) =
+                         super.transformVar(exp).also {
+-                            if (exp.s == TACKeyword.MEMORY.toVar()) {
++                            if (exp.s == memVar) {
+                                 fail<Any>()
+                             }
+                         }
+                 }
+-            }.map(cmd).takeIf { it != cmd }?.withDecls()
++            }.map(cmd)
++            reads.takeIf { it.isNotEmpty() }?.let { Access.ByteReads(lcmd, it) }
+         }
+-
+-        ptr `to?` replacement
++        access
+     }.toList()
+-
+     if (failures.isNotEmpty()) {
+-        Logger.alwaysWarn("${code.name}: failed to scalarize memory accesses")
++        Logger.alwaysWarn("${code.name}: failed to scalarize memory accesses; lowering memory to bytes")
+         failures.distinct().sortedBy { it.ptr }.forEach {
+             logger.info { "${code.name}: at $it" }
+         }
+-
+         CVTAlertReporter.reportAlert(
+             CVTAlertType.ANALYSIS,
+             CVTAlertSeverity.WARNING,
+@@ -217,24 +285,611 @@ fun optimizeSorobanMemory(code: CoreTACProgram): CoreTACProgram {
+             "Unable to optimize memory accesses for ${code.name}",
+             null
+         )
+-
+-        return code
++        return null
++    }
++    val webs = Webs(code, accesses)
++    val replacements = try {
++        accesses.indices.toList().parallelStream().map { i ->
++            accesses[i].lcmd.ptr to mergeMany(checkCandidates(accesses[i]), webs.replacement(i))
++        }.toList()
++    } catch (e: UnitLayoutException) {
++        Logger.alwaysWarn("${code.name}: memory units inconsistent (${e.message}); lowering memory to bytes")
++        return null
+     }
+-
+     val patched = code.patching { p ->
+         for ((ptr, impl) in replacements) {
+             p.replaceCommand(ptr, impl)
+         }
+-
+         p.addBefore(
+             CmdPointer(code.entryBlockId, 0),
+-            mergeMany(
+-                scalars.values.map {
+-                    assignHavoc(it)
++            webs.initialHavocs()
++        )
++    }
++    return CoreToCoreTransformer(ReportTypes.DSA, TACDSA::simplify).applyTransformer(patched)
++}
++
++/** How a span's ends cut units: a write's both, a read's start and, unless it would split a write, its end. */
++private enum class Cut { NONE, READ, WRITE }
++
++/** `[at, at + len)` of memory an access reads or writes. */
++private class Span(val at: Long, val len: Long, val cut: Cut)
++
++private fun elementSpans(at: Long, len: Long, stride: Long, width: Long, cut: Cut): List<Span> =
++    if (stride == 1L) {
++        listOf(Span(at, len, cut))
++    } else {
++        elements(len, stride, width).map { (off, w) -> Span(at + off, w, cut) }
++    }
++
++private fun Access.readSpans(): List<Span> = when (this) {
++    is Access.Load -> ats.map { Span(it, width, Cut.READ) }
++    is Access.ByteReads -> reads.values.map { Span(it, 1, Cut.NONE) }
++    is Access.Copy -> listOf(Span(src, len, Cut.READ))
++    is Access.CopyOut -> elementSpans(at, len, stride, width, Cut.READ)
++    is Access.Store, is Access.CopyIn -> listOf()
++}
++
++private fun Access.writeSpans(): List<Span> = when (this) {
++    is Access.Store -> ats.map { Span(it, width, Cut.WRITE) }
++    is Access.Copy -> listOf(Span(dst, len, Cut.WRITE))
++    is Access.CopyIn -> elementSpans(at, len, stride, width, Cut.WRITE)
++    is Access.Load, is Access.ByteReads, is Access.CopyOut -> listOf()
++}
++
++/**
++    Partitions the accesses into webs, each with its own [UnitLayout]: a read joins the web of every write whose bytes
++    may be the last ones written before it, and of every initial byte it may read. Each byte a read sees was then
++    written through its own web's scalars, so only accesses that can pass bytes to each other cut each other's units.
++    Without this, stack slots reused by unrelated inlined frames at other widths split 276 of 456 eight-byte stores
++    of a RedStone rule (57 s on the key model, no verdict in 2 h).
++
++    Node `2i` is the read side of access `i`, `2i + 1` its write side (a copy has both).
++ */
++private class Webs(code: CoreTACProgram, private val accesses: List<Access>) {
++    private val parent = ArrayList<Int>()
++    private val initialByte = HashMap<Long, Int>()
++
++    private fun node() = parent.size.also { parent += it }
++
++    private fun find(x: Int): Int {
++        var r = x
++        while (parent[r] != r) {
++            r = parent[r]
++        }
++        var y = x
++        while (parent[y] != r) {
++            y = parent[y].also { parent[y] = r }
++        }
++        return r
++    }
++
++    private fun union(x: Int, y: Int) {
++        val (a, b) = find(x) to find(y)
++        if (a != b) {
++            parent[a] = b
++        }
++    }
++
++    private val web: IntArray
++    private val layouts: List<UnitLayout>
++
++    init {
++        repeat(2 * accesses.size) { node() }
++        if (!linkReachingWrites(code)) {
++            // not a DAG in topological order: one web, the whole-program layout
++            for (e in 1 until 2 * accesses.size) {
++                union(0, e)
++            }
++        }
++        val spans = mutableMapOf<Int, MutableList<Span>>()
++        accesses.forEachIndexed { i, a ->
++            spans.getOrPut(find(2 * i)) { mutableListOf() } += a.readSpans()
++            spans.getOrPut(find(2 * i + 1)) { mutableListOf() } += a.writeSpans()
++        }
++        val roots = spans.keys.filter { spans.getValue(it).isNotEmpty() }
++        val index = roots.withIndex().associate { (k, r) -> r to k }
++        web = IntArray(2 * accesses.size) { index[find(it)] ?: -1 }
++        layouts = roots.map { r -> UnitLayout(spans.getValue(r), if (roots.size == 1) { "" } else { "w${index[r]}_" }) }
++    }
++
++    /** The layout of a side that touches no byte (a zero-length copy). */
++    private val untouched = UnitLayout(listOf(), "")
++
++    /**
++        Reaching writes, forward over the blocks in topological order: per byte, the writes (or [INITIAL]) that may have
++        written it last. A store with several candidate locations may leave each in place, so it kills nothing.
++        Returns false when the blocks have no topological order.
++     */
++    private fun linkReachingWrites(code: CoreTACProgram): Boolean {
++        val graph = code.analysisCache.graph
++        val byBlock = accesses.indices.groupBy { accesses[it].lcmd.ptr.block }
++        val initialOnly = treapSetOf(INITIAL)
++        val out = mutableMapOf<NBId, TreapMap<Long, TreapSet<Int>>>()
++        val order = topologicalOrderOrNull(code.blockgraph)?.reversed() ?: return false
++        for (b in order) {
++            var st: TreapMap<Long, TreapSet<Int>>? = null
++            for (p in graph.pred(b)) {
++                val s = out[p] ?: return false
++                st = st?.merge(s) { _, x, y -> (x ?: initialOnly).addAll(y ?: initialOnly) } ?: s
++            }
++            var cur = st ?: treapMapOf()
++            byBlock[b]?.sortedBy { accesses[it].lcmd.ptr.pos }?.forEach { i ->
++                val a = accesses[i]
++                for (s in a.readSpans()) {
++                    for (x in s.at until s.at + s.len) {
++                        for (w in cur[x] ?: initialOnly) {
++                            union(2 * i, if (w == INITIAL) { initialByte.getOrPut(x) { node() } } else { w })
++                        }
++                    }
++                }
++                val kills = a !is Access.Store || a.ats.size == 1
++                for (s in a.writeSpans()) {
++                    for (x in s.at until s.at + s.len) {
++                        cur = cur.put(x, if (kills) { treapSetOf(2 * i + 1) } else { (cur[x] ?: initialOnly).add(2 * i + 1) })
++                    }
++                }
++            }
++            out[b] = cur
++        }
++        return true
++    }
++
++    private fun layout(node: Int) = layouts.getOrNull(web[node]) ?: untouched
++
++    fun initialHavocs() = mergeMany(layouts.map { it.initialHavocs() })
++
++    fun replacement(i: Int): CommandWithRequiredDecls<TACCmd.Simple> = when (val a = accesses[i]) {
++        is Access.Store -> layout(2 * i + 1).store(a)
++        is Access.Load -> layout(2 * i).load(a)
++        is Access.ByteReads -> layout(2 * i).byteReads(a)
++        is Access.Copy -> copy(a, layout(2 * i), layout(2 * i + 1))
++        is Access.CopyOut -> layout(2 * i).copyOut(a)
++        is Access.CopyIn -> layout(2 * i + 1).copyIn(a)
++    }
++
++    companion object {
++        private const val INITIAL = -1
++    }
++}
++
++/** A memory-to-memory copy reads its source as [from] cuts it and writes whole units of [to]. */
++private fun copy(a: Access.Copy, from: UnitLayout, to: UnitLayout): CommandWithRequiredDecls<TACCmd.Simple> {
++    if (a.src == a.dst && from === to) {
++        return CommandWithRequiredDecls()
++    }
++    val dst = to.wholeUnits(a.dst, a.len)
++    val values = dst.map { from.read(a.src + (it.start - a.dst), it.len, exact = false) }
++    val overlap = from === to && a.src < a.dst + a.len && a.dst < a.src + a.len
++    if (!overlap) {
++        return mergeMany(dst.zip(values).map { (u, v) -> assign(to.scalar(u.start), a.cmd.meta) { v } })
++    }
++    // A copy reads the memory it was given, so an overlapping one reads every source unit before it writes.
++    val tmps = values.map { TACKeyword.TMP(Tag.Bit256, "memmove") }
++    return mergeMany(
++        mergeMany(tmps.zip(values).map { (t, v) -> assign(t) { v } }),
++        mergeMany(dst.zip(tmps).map { (u, t) -> assign(to.scalar(u.start), a.cmd.meta) { t.asSym() } })
++    )
++}
++
++/**
++    Splits every byte range a web accesses into units, one scalar each.
++
++    Every store and copy element starts and ends on a unit boundary, so a write covers whole units. A load or copy
++    source starts on one too, and ends on one unless that would split a write: a read of a write's low bytes (an enum
++    tag under its payload) masks it instead of splitting every such write (a RedStone rule: 22 fewer div, 35 fewer mod).
++    A read starting inside a write still splits it, so pieces chain: shifting one wide unit by several offsets took a
++    reviewer case from 124 s to 509 s. A memory-to-memory copy reads the source as it is cut, extracting and composing
++    where the two sides differ: mirroring cuts across copies instead fragmented whole stack frames (a steps rule went
++    from 42 s to over 20 min). One-byte reads (expression selects, byte copies out of memory) extract from a unit.
++ */
++private class UnitLayout(accessed: List<Span>, private val name: String) {
++    /** start -> length */
++    private val units = TreeMap<Long, Long>()
++    private val scalarVars = ConcurrentHashMap<Long, TACSymbol.Var>()
++
++    init {
++        val cuts = TreeSet<Long>()
++        val spans = mutableListOf<Pair<Long, Long>>()
++        val writes = accessed.filter { it.cut == Cut.WRITE && it.len > 0 }
++        fun splitsAWrite(c: Long) = writes.any { it.at < c && c < it.at + it.len }
++        for (sp in accessed) {
++            if (sp.len <= 0) {
++                continue
++            }
++            spans += sp.at to sp.at + sp.len
++            when (sp.cut) {
++                Cut.WRITE -> {
++                    cuts += sp.at
++                    cuts += sp.at + sp.len
++                }
++                Cut.READ -> {
++                    cuts += sp.at
++                    if (!splitsAWrite(sp.at + sp.len)) {
++                        cuts += sp.at + sp.len
++                    }
++                }
++                Cut.NONE -> Unit
++            }
++        }
++        val covered = mutableListOf<LongArray>()
++        for ((s, e) in spans.sortedBy { it.first }) {
++            val last = covered.lastOrNull()
++            if (last != null && s <= last[1]) {
++                last[1] = maxOf(last[1], e)
++            } else {
++                covered += longArrayOf(s, e)
++            }
++        }
++        covered.forEach { (s, e) ->
++            cuts += s
++            cuts += e
++        }
++        do {
++            var split = false
++            for ((s, e) in covered) {
++                var prev = s
++                for (c in cuts.subSet(s, false, e, true).toList()) {
++                    var m = (prev / MAX_UNIT_BYTES + 1) * MAX_UNIT_BYTES
++                    while (c - prev > MAX_UNIT_BYTES && m < c) {
++                        split = cuts.add(m) || split
++                        m += MAX_UNIT_BYTES
++                    }
++                    prev = c
++                }
++            }
++        } while (split)
++        for ((s, e) in covered) {
++            var prev = s
++            for (c in cuts.subSet(s, false, e, true)) {
++                units[prev] = c - prev
++                prev = c
++            }
++        }
++    }
++
++    /**
++        Units narrower than [MAX_UNIT_BYTES] always hold exactly their bytes: they start in range and every write masks,
++        so composing them needs no masks. (Only those can be pieces of a composed read.)
++     */
++    private fun isNarrow(start: Long) = (units[start] ?: MAX_UNIT_BYTES) < MAX_UNIT_BYTES
++
++    fun initialHavocs() = mergeMany(
++        scalarVars.entries.map { (start, v) ->
++            if (isNarrow(start)) {
++                mergeMany(assignHavoc(v), assume { v.asSym() lt pow256(units.getValue(start)).asTACExpr })
++            } else {
++                assignHavoc(v)
++            }
++        }
++    )
++
++    private fun inRange(start: Long, value: TACExpr): TACExpr =
++        if (isNarrow(start)) { expr { value mod pow256(units.getValue(start)).asTACExpr } } else { value }
++
++    fun scalar(start: Long) = scalarVars.computeIfAbsent(start) {
++        TACSymbol.Var("mem${name}0x${it.toString(16)}", Tag.Bit256)
++    }
++
++    /** The part `[lo, hi)` of the unit `[start, start + len)`. */
++    class Piece(val start: Long, val len: Long, val lo: Long, val hi: Long) {
++        val whole get() = lo == start && hi == start + len
++    }
++
++    private fun pieces(at: Long, n: Long): List<Piece> {
++        val out = mutableListOf<Piece>()
++        var x = at
++        while (x < at + n) {
++            val (start, len) = units.floorEntry(x)?.takeIf { x < it.key + it.value }
++                ?: throw UnitLayoutException("no unit holds 0x${x.toString(16)}")
++            val hi = minOf(start + len, at + n)
++            out += Piece(start, len, x, hi)
++            x = hi
++        }
++        return out
++    }
++
++    fun wholeUnits(at: Long, n: Long) = pieces(at, n).also { ps ->
++        if (ps.any { !it.whole }) {
++            throw UnitLayoutException("0x${at.toString(16)}+$n splits a unit")
++        }
++    }
++
++    /**
++        The bytes `[at, at + n)` as a little-endian number. A unit holds its bytes in its low bits and anything above
++        them, so every consumer cuts what it reads: a load does so itself, [exact] makes the read do it.
++     */
++    fun read(at: Long, n: Long, exact: Boolean): TACExpr {
++        val ps = pieces(at, n)
++        ps.singleOrNull()?.takeIf { it.whole && !exact }?.let { return scalar(it.start).asSym() }
++        return ps.map { p ->
++            val v = scalar(p.start).asSym()
++            val shifted = if (p.lo == p.start) { v } else { expr { v div pow256(p.lo - p.start).asTACExpr } }
++            val piece = if (p.whole && isNarrow(p.start)) { v } else { expr { shifted mod pow256(p.hi - p.lo).asTACExpr } }
++            if (p.lo == at) { piece } else { expr { piece mul pow256(p.lo - at).asTACExpr } }
++        }.reduce { a, b -> expr { a add b } }
++    }
++
++    fun write(at: Long, n: Long, value: TACExpr, meta: MetaMap): CommandWithRequiredDecls<TACCmd.Simple> {
++        val us = wholeUnits(at, n)
++        us.singleOrNull()?.let { return assign(scalar(it.start), meta) { inRange(it.start, value) } }
++        return splitInto(us.map { scalar(it.start) to it.len }, value, meta)
++    }
++
++    fun load(a: Access.Load) = assign(a.cmd.lhs, a.cmd.meta) {
++        // the location is one of `ats`: test it against each but the last
++        a.ats.dropLast(1).foldRight(read(a.ats.last(), a.width, exact = false)) { at, rest ->
++            ite(a.cmd.loc.asSym() eq at.asTACExpr, read(at, a.width, exact = false), rest)
++        }
++    }
++
++    fun byteReads(a: Access.ByteReads) = object : DefaultTACCmdMapper() {
++        override val exprMapper = object : DefaultTACExprTransformer() {
++            override fun transformSelect(base: TACExpr, loc: TACExpr, tag: Tag?) =
++                if (base.getAs<TACExpr.Sym>()?.s == memVar) {
++                    read(a.reads[loc] ?: throw UnitLayoutException("unresolved read $loc"), 1, exact = true)
++                } else {
++                    super.transformSelect(base, loc, tag)
++                }
++        }
++    }.map(a.lcmd.cmd).withDecls()
++
++    fun store(a: Access.Store): CommandWithRequiredDecls<TACCmd.Simple> {
++        val value = a.cmd.value.asSym()
++        a.ats.singleOrNull()?.let { return write(it, a.width, value, a.cmd.meta) }
++        // Each candidate's units take the value only when the location is that candidate.
++        return mergeMany(
++            a.ats.map { at ->
++                val us = wholeUnits(at, a.width)
++                val pieces = us.map { TACKeyword.TMP(Tag.Bit256, "memPiece") to it.len }
++                mergeMany(
++                    if (us.size == 1) {
++                        assign(pieces.single().first) { inRange(us.single().start, value) }
++                    } else {
++                        splitInto(pieces, value, MetaMap())
++                    },
++                    mergeMany(
++                        us.zip(pieces).map { (u, p) ->
++                            assign(scalar(u.start), a.cmd.meta) {
++                                ite(a.cmd.loc.asSym() eq at.asTACExpr, p.first.asSym(), scalar(u.start).asSym())
++                            }
++                        }
++                    )
++                )
++            }
++        )
++    }
++
++    fun copyOut(a: Access.CopyOut) = mergeMany(
++        elements(a.len, a.stride, a.width).map { (off, w) ->
++            expr { a.cmd.dstOffset.asSym() add off.asTACExpr }.letVar("memOutLoc") { dstLoc ->
++                read(a.at + off, w, exact = a.stride == 1L).letVar("memOut") { v ->
++                    TACCmd.Simple.AssigningCmd.ByteStore(
++                        loc = dstLoc.s,
++                        value = v.s,
++                        base = a.cmd.dstBase,
++                        meta = a.cmd.meta
++                    ).withDecls()
++                }
++            }
++        }
++    )
++
++    fun copyIn(a: Access.CopyIn): CommandWithRequiredDecls<TACCmd.Simple> {
++        fun srcLoc(off: Long) = expr { a.cmd.srcOffset.asSym() add off.asTACExpr }
++        fun loadInto(lhs: TACSymbol.Var, off: Long) = srcLoc(off).letVar("memInLoc") { loc ->
++            TACCmd.Simple.AssigningCmd.ByteLoad(
++                lhs = lhs,
++                loc = loc.s,
++                base = a.cmd.srcBase,
++                meta = a.cmd.meta
++            ).withDecls(lhs)
++        }
++        if (a.stride == 1L) {
++            return mergeMany(
++                wholeUnits(a.at, a.len).map { u ->
++                    val off = u.start - a.at
++                    if (u.len == 1L) {
++                        assign(scalar(u.start), a.cmd.meta) { select(a.cmd.srcBase.asSym(), srcLoc(off)) mod 256.asTACExpr }
++                    } else {
++                        assign(scalar(u.start), a.cmd.meta) {
++                            (0L until u.len).map { j ->
++                                val b = select(a.cmd.srcBase.asSym(), srcLoc(off + j)) mod 256.asTACExpr
++                                if (j == 0L) { b } else { b mul pow256(j).asTACExpr }
++                            }.reduce { x, y -> x add y }
++                        }
++                    }
+                 }
+             )
++        }
++        return mergeMany(
++            elements(a.len, a.stride, a.width).map { (off, w) ->
++                val us = wholeUnits(a.at + off, w)
++                if (us.size == 1 && !isNarrow(us.single().start)) {
++                    loadInto(scalar(us.single().start), off)
++                } else {
++                    val elem = TACKeyword.TMP(Tag.Bit256, "memInElem")
++                    mergeMany(loadInto(elem, off), write(a.at + off, w, elem.asSym(), a.cmd.meta))
++                }
++            }
+         )
+     }
++}
+ 
+-    return CoreToCoreTransformer(ReportTypes.DSA, TACDSA::simplify).applyTransformer(patched)
++/**
++    Memory with one byte per key, for programs with an address the scalarization could not resolve. Map passes that
++    treat a key as an independent cell are exact on it. Bytes the program never wrote (initial memory, havoc buffers)
++    may hold more than 8 bits; a composed load then over-approximates, never under-approximates, the real bytes.
++ */
++private fun lowerSorobanMemoryToBytes(code: CoreTACProgram): CoreTACProgram {
++    val simplifier = ExpressionSimplifier(code.analysisCache.graph, trySimplifyConfluence = true)
++    val replacements = code.parallelLtacStream().mapNotNull { (ptr, cmd) ->
++        when {
++            cmd is TACCmd.Simple.AssigningCmd.ByteStore && cmd.base == memVar -> ptr to storeBytes(cmd)
++            cmd is TACCmd.Simple.AssigningCmd.ByteLoad && cmd.base == memVar && cmd.accessWidth() > 1 ->
++                ptr to loadBytes(cmd)
++            cmd is TACCmd.Simple.ByteLongCopy && (cmd.srcBase == memVar) != (cmd.dstBase == memVar) -> {
++                val stride = cmd.meta[LONG_COPY_STRIDE]?.toLong() ?: 1L
++                val width = cmd.meta[WASM_MEMORY_OP_WIDTH]?.toLong() ?: stride
++                val len = simplifier.simplify(cmd.length.asSym(), ptr, true).getAsConst()
++                    ?.takeIf { it.signum() >= 0 && it.bitLength() <= 31 }?.toLong()
++                when {
++                    stride == 1L -> null
++                    cmd.dstBase == memVar -> ptr to copyBytesIn(cmd, stride, width, len)
++                    else -> ptr to copyBytesOut(cmd, stride, width, len)
++                }
++            }
++            else -> null
++        }
++    }.toList()
++    return code.patching { p ->
++        for ((ptr, impl) in replacements) {
++            p.replaceCommand(ptr, impl)
++        }
++    }
++}
++
++private val byteMeta get() = MetaMap(WASM_MEMORY_OP_WIDTH to 1)
++
++private fun locPlus(loc: TACSymbol, off: Long): TACExpr =
++    if (off == 0L) { loc.asSym() } else { expr { loc.asSym() add off.asTACExpr } }
++
++private fun storeBytes(cmd: TACCmd.Simple.AssigningCmd.ByteStore): CommandWithRequiredDecls<TACCmd.Simple> {
++    val bytes = (0L until cmd.accessWidth()).map { TACKeyword.TMP(Tag.Bit256, "memByte") }
++    val split = if (bytes.size == 1) {
++        assign(bytes.single()) { cmd.value.asSym() mod 256.asTACExpr }
++    } else {
++        splitInto(bytes.map { it to 1L }, cmd.value.asSym(), MetaMap(), assumeSum = true)
++    }
++    return mergeMany(
++        split,
++        mergeMany(
++            bytes.mapIndexed { i, b ->
++                locPlus(cmd.loc, i.toLong()).letVar("memByteLoc") { loc ->
++                    TACCmd.Simple.AssigningCmd.ByteStore(loc = loc.s, value = b, base = memVar, meta = cmd.meta + byteMeta)
++                        .withDecls(b, memVar)
++                }
++            }
++        )
++    )
++}
++
++/** Reads [width] bytes of memory at [loc] into fresh variables, lowest first. */
++private fun readBytes(loc: TACSymbol, width: Long): Pair<List<TACSymbol.Var>, CommandWithRequiredDecls<TACCmd.Simple>> {
++    val bytes = (0L until width).map { TACKeyword.TMP(Tag.Bit256, "memByte") }
++    return bytes to mergeMany(
++        bytes.mapIndexed { i, b ->
++            locPlus(loc, i.toLong()).letVar("memByteLoc") { l ->
++                TACCmd.Simple.AssigningCmd.ByteLoad(lhs = b, loc = l.s, base = memVar, meta = byteMeta).withDecls(b, memVar)
++            }
++        }
++    )
++}
++
++private fun compose(bytes: List<TACExpr>): TACExpr =
++    bytes.mapIndexed { i, b -> if (i == 0) { b } else { expr { b mul pow256(i.toLong()).asTACExpr } } }
++        .reduce { x, y -> expr { x add y } }
++
++private fun loadBytes(cmd: TACCmd.Simple.AssigningCmd.ByteLoad): CommandWithRequiredDecls<TACCmd.Simple> {
++    val (bytes, loads) = readBytes(cmd.loc, cmd.accessWidth())
++    return mergeMany(loads, assign(cmd.lhs, cmd.meta) { compose(bytes.map { it.asSym() }) })
++}
++
++/** A strided copy into memory: element k of the source map becomes bytes `[k*stride, k*stride + width)`. */
++private fun copyBytesIn(
++    cmd: TACCmd.Simple.ByteLongCopy,
++    stride: Long,
++    width: Long,
++    len: Long?
++): CommandWithRequiredDecls<TACCmd.Simple> {
++    if (len != null) {
++        return mergeMany(
++            elements(len, stride, width).map { (off, w) ->
++                val elem = TACKeyword.TMP(Tag.Bit256, "memInElem")
++                mergeMany(
++                    locPlus(cmd.srcOffset, off).letVar("memInLoc") { loc ->
++                        TACCmd.Simple.AssigningCmd.ByteLoad(lhs = elem, loc = loc.s, base = cmd.srcBase, meta = cmd.meta)
++                            .withDecls(elem)
++                    },
++                    locPlus(cmd.dstOffset, off).letVar("memInDst") { dst ->
++                        storeBytes(
++                            TACCmd.Simple.AssigningCmd.ByteStore(
++                                loc = dst.s,
++                                value = elem,
++                                base = memVar,
++                                meta = MetaMap(WASM_MEMORY_OP_WIDTH to w.toInt())
++                            )
++                        )
++                    }
++                )
++            }
++        )
++    }
++    val view = TACKeyword.TMP(Tag.ByteMap, "memInView")
++    return mergeMany(
++        defineMap(view) { (j) ->
++            val rel = j sub cmd.srcOffset.asSym()
++            val r = rel mod stride.asTACExpr
++            val untouched: TACExpr = select(memVar.asSym(), cmd.dstOffset.asSym() add rel)
++            (0L until width).fold(untouched) { acc, t ->
++                ite(
++                    r eq t.asTACExpr,
++                    (select(cmd.srcBase.asSym(), j sub t.asTACExpr) div pow256(t).asTACExpr) mod 256.asTACExpr,
++                    acc
++                )
++            }
++        },
++        TACCmd.Simple.ByteLongCopy(
++            dstOffset = cmd.dstOffset,
++            srcOffset = cmd.srcOffset,
++            length = cmd.length,
++            dstBase = memVar,
++            srcBase = view,
++            meta = MetaMap(LONG_COPY_STRIDE to 1)
++        ).withDecls(view, memVar)
++    )
++}
++
++/** A strided copy out of memory: element k of the target map is bytes `[k*stride, k*stride + width)`. */
++private fun copyBytesOut(
++    cmd: TACCmd.Simple.ByteLongCopy,
++    stride: Long,
++    width: Long,
++    len: Long?
++): CommandWithRequiredDecls<TACCmd.Simple> {
++    if (len != null) {
++        return mergeMany(
++            elements(len, stride, width).map { (off, w) ->
++                locPlus(cmd.srcOffset, off).letVar("memOutSrc") { src ->
++                    val (bytes, loads) = readBytes(src.s, w)
++                    mergeMany(
++                        loads,
++                        compose(bytes.map { it.asSym() }).letVar("memOut") { v ->
++                            locPlus(cmd.dstOffset, off).letVar("memOutLoc") { loc ->
++                                TACCmd.Simple.AssigningCmd.ByteStore(
++                                    loc = loc.s,
++                                    value = v.s,
++                                    base = cmd.dstBase,
++                                    meta = cmd.meta
++                                ).withDecls()
++                            }
++                        }
++                    )
++                }
++            }
++        )
++    }
++    val view = TACKeyword.TMP(Tag.ByteMap, "memOutView")
++    return mergeMany(
++        defineMap(view) { (j) ->
++            compose((0L until width).map { t -> select(memVar.asSym(), j add t.asTACExpr) })
++        },
++        TACCmd.Simple.ByteLongCopy(
++            dstOffset = cmd.dstOffset,
++            srcOffset = cmd.srcOffset,
++            length = cmd.length,
++            dstBase = cmd.dstBase,
++            srcBase = view,
++            meta = cmd.meta
++        ).withDecls(view)
++    )
+ }
+diff --git a/src/main/kotlin/wasm/host/soroban/types/MapType.kt b/src/main/kotlin/wasm/host/soroban/types/MapType.kt
+index c1ce4254..e3e9d019 100644
+--- a/src/main/kotlin/wasm/host/soroban/types/MapType.kt
++++ b/src/main/kotlin/wasm/host/soroban/types/MapType.kt
+@@ -27,6 +27,7 @@ import utils.*
+ import vc.data.*
+ import wasm.WasmPipelinePhase
+ import wasm.WasmPostUnrollSummary
++import wasm.impCfg.WASM_MEMORY_OP_WIDTH
+ import wasm.analysis.memory.*
+ import wasm.host.soroban.*
+ 
+@@ -357,11 +358,13 @@ object MapType : MappingType() {
+                         prev + mergeMany(
+                             SymbolType.newFromStrPtr(key, keyLoc, staticData),
+                             Val.assertValid(key, "map", "map_new_from_linear_memory"),
+-                            assign(value) {
+-                                select(
+-                                    TACKeyword.MEMORY.toVar().asSym(),
+-                                    valsPos add offset.asTACExpr
+-                                )
++                            TACExprFactUntyped { valsPos add offset.asTACExpr }.letVar("mapValLoc") { loc ->
++                                TACCmd.Simple.AssigningCmd.ByteLoad(
++                                    lhs = value,
++                                    loc = loc.s,
++                                    base = TACKeyword.MEMORY.toVar(),
++                                    meta = MetaMap(WASM_MEMORY_OP_WIDTH to Val.sizeInBytes)
++                                ).withDecls(value, TACKeyword.MEMORY.toVar())
+                             },
+                             put(newHandle, oldHandle, key, value)
+                         )
+@@ -474,7 +477,8 @@ object MapType : MappingType() {
+                                 TACCmd.Simple.AssigningCmd.ByteStore(
+                                     locVar.s,
+                                     value,
+-                                    TACKeyword.MEMORY.toVar()
++                                    TACKeyword.MEMORY.toVar(),
++                                    MetaMap(WASM_MEMORY_OP_WIDTH to Val.sizeInBytes)
+                                 ).withDecls(TACKeyword.MEMORY.toVar())
+                             }
+                         }
+diff --git a/src/main/kotlin/wasm/host/soroban/types/VecType.kt b/src/main/kotlin/wasm/host/soroban/types/VecType.kt
+index cf0b5dd8..756b8abb 100644
+--- a/src/main/kotlin/wasm/host/soroban/types/VecType.kt
++++ b/src/main/kotlin/wasm/host/soroban/types/VecType.kt
+@@ -29,6 +29,7 @@ import utils.*
+ import vc.data.*
+ import wasm.WasmPipelinePhase
+ import wasm.WasmPostUnrollSummary
++import wasm.impCfg.WASM_MEMORY_OP_WIDTH
+ import wasm.host.soroban.*
+ import wasm.host.soroban.Val.digest
+ import wasm.host.soroban.Val.withDigest
+@@ -57,13 +58,25 @@ object VecType : ArrayType() {
+             analysisCache: TACCommandGraphAnalysisCache
+         ): CommandWithRequiredDecls<TACCmd.Simple> = simplifiedInputs.let { (p, l) ->
+             l.evalAsConst()?.safeAsInt()?.let { lengthLiteral ->
+-                Val.setObjectDigest(tag, handle.asSym()) {
+-                    (0 until lengthLiteral).map {
+-                        Val.digest(
+-                            select(TACKeyword.MEMORY.toVar().asSym(), p add (it.asTACExpr mul Val.sizeInBytes.asTACExpr))
+-                        )
++                // A select of memory reads one byte; each element is an 8-byte Val.
++                val elems = (0 until lengthLiteral).map { TACKeyword.TMP(Tag.Bit256, "vecElem") }
++                mergeMany(
++                    mergeMany(
++                        elems.mapIndexed { i, elem ->
++                            TACExprFactUntyped { p add (i.asTACExpr mul Val.sizeInBytes.asTACExpr) }.letVar("vecElemLoc") { loc ->
++                                TACCmd.Simple.AssigningCmd.ByteLoad(
++                                    lhs = elem,
++                                    loc = loc.s,
++                                    base = TACKeyword.MEMORY.toVar(),
++                                    meta = MetaMap(WASM_MEMORY_OP_WIDTH to Val.sizeInBytes)
++                                ).withDecls(elem, TACKeyword.MEMORY.toVar())
++                            }
++                        }
++                    ),
++                    Val.setObjectDigest(tag, handle.asSym()) {
++                        elems.map { Val.digest(it.asSym()) }
+                     }
+-                }
++                )
+             } ?: CommandWithRequiredDecls()
+         }
+ 
+diff --git a/src/main/kotlin/wasm/impCfg/WasmImpInstr.kt b/src/main/kotlin/wasm/impCfg/WasmImpInstr.kt
+index 3f486fd2..12cf3d4e 100644
+--- a/src/main/kotlin/wasm/impCfg/WasmImpInstr.kt
++++ b/src/main/kotlin/wasm/impCfg/WasmImpInstr.kt
+@@ -544,7 +544,14 @@ sealed class StraightLine(addr: WASMAddress? = null) : WasmImpCfgCmd(addr) {
+                 ).withDecls(rawVal),
+                 // Narrow the result to the operation's bit width
+                 assign(lhs) {
+-                    rawVal.asSym().mod(BigInteger.TWO.pow(op.widthInBytes * 8).asTACExpr)
++                    rawVal.asSym().mod(BigInteger.TWO.pow(op.widthInBytes * 8).asTACExpr).let { narrow ->
++                        if (op.signExtends) {
++                            TACExpr.BinOp.SignExtend((op.widthInBytes - 1).asTACExpr, narrow, Tag.Bit256)
++                                .mod(BigInteger.TWO.pow(if (op.type == WasmPrimitiveType.I32) { 32 } else { 64 }).asTACExpr)
++                        } else {
++                            narrow
++                        }
++                    }
+                 }
+             )
+         }
+@@ -723,7 +730,7 @@ sealed class StraightLine(addr: WASMAddress? = null) : WasmImpCfgCmd(addr) {
+             val initBuf = TACKeyword.TMP(Tag.ByteMap, "memset")
+             return mergeMany(
+                 defineMap(initBuf) { _ ->
+-                    valueSym.asSym()
++                    valueSym.asSym() mod 256.asTACExpr
+                 },
+                 CommandWithRequiredDecls(
+                     TACCmd.Simple.ByteLongCopy(
+@@ -1177,3 +1184,9 @@ object WasmImpInstr {
+ private fun String.replaceHTMLEscapes(): String =
+     replace("<", "&lt").replace(">", "&gt")
+ 
++private val LoadMemoryOp.signExtends
++    get() = when (this) {
++        LoadMemoryOp.I32LOAD8_S, LoadMemoryOp.I64LOAD8_S, LoadMemoryOp.I32LOAD16_S,
++        LoadMemoryOp.I64LOAD16_S, LoadMemoryOp.I64LOAD32_S -> true
++        else -> false
++    }
+diff --git a/src/main/kotlin/wasm/summarization/WasmBuiltinCallSummarizer.kt b/src/main/kotlin/wasm/summarization/WasmBuiltinCallSummarizer.kt
+index 880f4e20..e99031f4 100644
+--- a/src/main/kotlin/wasm/summarization/WasmBuiltinCallSummarizer.kt
++++ b/src/main/kotlin/wasm/summarization/WasmBuiltinCallSummarizer.kt
+@@ -439,9 +439,9 @@ class WasmBuiltinCallSummarizer(private val typeContext: Map<WasmName, WasmProgr
+                 )
+             }
+             mergeMany(
+-                memStore(loc.toTacSymbol().asSym(), resLow),
+-                memStore(locHigh, resHigh),
+-                memStore(overflowLoc.toTacSymbol().asSym(), isOverflow)
++                memStore(loc.toTacSymbol().asSym(), resLow, MetaMap(WASM_MEMORY_OP_WIDTH to 8)),
++                memStore(locHigh, resHigh, MetaMap(WASM_MEMORY_OP_WIDTH to 8)),
++                memStore(overflowLoc.toTacSymbol().asSym(), isOverflow, MetaMap(WASM_MEMORY_OP_WIDTH to 4))
+             )
+         }
+     }
+@@ -472,8 +472,8 @@ class WasmBuiltinCallSummarizer(private val typeContext: Map<WasmName, WasmProgr
+                             val locHigh = txf { (loc.toTacSymbol().asSym() add 8.asTACExpr).mod(I32_MOD) }
+                             mergeMany(
+                                 Trap.assert("Denominator is 0") { y neq Zero },
+-                                memStore(loc.toTacSymbol().asSym(), resLow),
+-                                memStore(locHigh, resHigh)
++                                memStore(loc.toTacSymbol().asSym(), resLow, MetaMap(WASM_MEMORY_OP_WIDTH to 8)),
++                                memStore(locHigh, resHigh, MetaMap(WASM_MEMORY_OP_WIDTH to 8))
+                             )
+                         }
+                 }
+@@ -509,8 +509,8 @@ class WasmBuiltinCallSummarizer(private val typeContext: Map<WasmName, WasmProgr
+                                     txf { (loc.toTacSymbol().asSym() add 8.asTACExpr).mod(I32_MOD) }
+                                 mergeMany(
+                                     Trap.assert("Denominator is 0") { y neq Zero },
+-                                    memStore(loc.toTacSymbol().asSym(), resLow),
+-                                    memStore(locHigh, resHigh)
++                                    memStore(loc.toTacSymbol().asSym(), resLow, MetaMap(WASM_MEMORY_OP_WIDTH to 8)),
++                                    memStore(locHigh, resHigh, MetaMap(WASM_MEMORY_OP_WIDTH to 8))
+                                 )
+                             }
+                     }
+@@ -538,8 +538,8 @@ class WasmBuiltinCallSummarizer(private val typeContext: Map<WasmName, WasmProgr
+                                     txf { (loc.toTacSymbol().asSym() add 8.asTACExpr).mod(I32_MOD) }
+                                 mergeMany(
+                                     Trap.assert("Denominator is 0") { y neq Zero },
+-                                    memStore(loc.toTacSymbol().asSym(), resLow),
+-                                    memStore(locHigh, resHigh)
++                                    memStore(loc.toTacSymbol().asSym(), resLow, MetaMap(WASM_MEMORY_OP_WIDTH to 8)),
++                                    memStore(locHigh, resHigh, MetaMap(WASM_MEMORY_OP_WIDTH to 8))
+                                 )
+                             }
+                     }
+@@ -566,7 +566,7 @@ class WasmBuiltinCallSummarizer(private val typeContext: Map<WasmName, WasmProgr
+         val initBuf = TACKeyword.TMP(Tag.ByteMap, "memset")
+         return mergeMany(
+             defineMap(initBuf) { _ ->
+-                initSym.asSym()
++                initSym.asSym() mod 256.asTACExpr
+             },
+             CommandWithRequiredDecls(
+                 TACCmd.Simple.ByteLongCopy(
+diff --git a/src/main/kotlin/wasm/summarization/soroban/SorobanSDKSummarizer.kt b/src/main/kotlin/wasm/summarization/soroban/SorobanSDKSummarizer.kt
+index 1211d88d..17cc3972 100644
+--- a/src/main/kotlin/wasm/summarization/soroban/SorobanSDKSummarizer.kt
++++ b/src/main/kotlin/wasm/summarization/soroban/SorobanSDKSummarizer.kt
+@@ -287,8 +287,8 @@ class SorobanSDKSummarizer(
+                 // or encode the bv directly in the Val (if it's a small value)
+                 type.encodeToVal(handle, bv256.s)
+             },
+-            memStore(ptr.asSym(), 0.asTACExpr),
+-            memStore(TACExprFactUntyped { ptr.asSym().add(8.asTACExpr) }, handle.asSym()),
++            memStore(ptr.asSym(), 0.asTACExpr, MetaMap(WASM_MEMORY_OP_WIDTH to 8)),
++            memStore(TACExprFactUntyped { ptr.asSym().add(8.asTACExpr) }, handle.asSym(), MetaMap(WASM_MEMORY_OP_WIDTH to 8)),
+             exit
+         )
+     }
+@@ -393,7 +393,7 @@ class SorobanSDKSummarizer(
+                     t = 0.asTACExpr,
+                     e = 1.asTACExpr)
+             }.letVar { success ->
+-                memStore(ptr.asSym(), success)
++                memStore(ptr.asSym(), success, MetaMap(WASM_MEMORY_OP_WIDTH to 8))
+             },
+             mergeMany(
+                 pieces.withIndex().map { (i, piece) ->
+@@ -402,7 +402,8 @@ class SorobanSDKSummarizer(
+                     val offset = (valueOffset + (type.numPieces - 1 - i)*8).asTACExpr
+                     memStore(
+                         txf { ptr.asSym().add(offset) },
+-                        piece.asSym()
++                        piece.asSym(),
++                        MetaMap(WASM_MEMORY_OP_WIDTH to 8)
+                     )
+                 }
+             ),
+diff --git a/src/test/kotlin/analysis/dataflow/DemandDefAnalysisTest.kt b/src/test/kotlin/analysis/dataflow/DemandDefAnalysisTest.kt
+new file mode 100644
+index 00000000..0f50fd8c
+--- /dev/null
++++ b/src/test/kotlin/analysis/dataflow/DemandDefAnalysisTest.kt
+@@ -0,0 +1,91 @@
++/*
++ *     The Certora Prover
++ *     Copyright (C) 2025  Certora Ltd.
++ *
++ *     This program is free software: you can redistribute it and/or modify
++ *     it under the terms of the GNU General Public License as published by
++ *     the Free Software Foundation, version 3 of the License.
++ *
++ *     This program is distributed in the hope that it will be useful,
++ *     but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *     GNU General Public License for more details.
++ *
++ *     You should have received a copy of the GNU General Public License
++ *     along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package analysis.dataflow
++
++import analysis.MockStackVarMixin
++import analysis.TACCommandGraph
++import config.Config
++import config.ConfigScope
++import org.junit.jupiter.api.Test
++import testing.ttl.TACMockLanguage
++
++/** In test mode every loose query cross-checks the demand-driven answer against the whole-program dataflow. */
++class DemandDefAnalysisTest : MockStackVarMixin {
++    private fun checkAllQueries(graph: TACCommandGraph) =
++        ConfigScope(Config.TestMode, true).use {
++            val du = graph.cache[LooseDefAnalysis]
++            val vars = graph.commands.flatMap { it.cmd.getFreeVarsOfRhs() + listOfNotNull(it.cmd.getLhs()) }.toSet()
++            for (ptr in graph.commands.map { it.ptr }) {
++                for (v in vars) {
++                    du.defSitesOf(v, ptr)
++                }
++            }
++        }
++
++    @Test
++    fun nestedLoops() = checkAllQueries(TACMockLanguage.make {
++        L1024 = 4
++        L1021 = 0
++        `while`(L(1022), "L1024 == 0x0") {
++            L1023 = "L1023 + L1024"
++            `while`(L(1020), "L1021 == 0x0") {
++                L1021 = "L1021 + L1024"
++                L1024 = "L1023 - L1021"
++            }
++            L1024 = "L1023 - L1024"
++        }
++        L1022 = "L1024 + L1021"
++        exit()
++    })
++
++    @Test
++    fun branchesInLoop() = checkAllQueries(TACMockLanguage.make {
++        L1024 = 3
++        `while`(L(1022), "L1024 == 0x0") {
++            `if`(1023, `*`) {
++                L1024 = 4
++            } `else` {
++                L1021 = "L1024 + 0x1"
++            }
++            `if`(1020, `*`) {
++                exit()
++            } `else` { nop }
++            L1023 = "L1024 + L1021"
++        }
++        L1020 = "L1024 + 0x3"
++        exit()
++    })
++
++    @Test
++    fun diamondsWithoutLoops() = checkAllQueries(TACMockLanguage.make {
++        L1023 = 6
++        L1024 = `*`
++        `if`(L(1024)) {
++            L1023 = 4
++        } `else` {
++            L1022 = 3
++        }
++        `if`(1021, `*`) {
++            L1022 = "L1023 + 0x1"
++        } `else` {
++            nop
++        }
++        L1020 = "L1023 + L1022"
++        exit()
++    })
++}
+diff --git a/src/test/kotlin/analysis/numeric/IndexedQualifierMapTest.kt b/src/test/kotlin/analysis/numeric/IndexedQualifierMapTest.kt
+new file mode 100644
+index 00000000..03af3eb9
+--- /dev/null
++++ b/src/test/kotlin/analysis/numeric/IndexedQualifierMapTest.kt
+@@ -0,0 +1,121 @@
++/*
++ *     The Certora Prover
++ *     Copyright (C) 2025  Certora Ltd.
++ *
++ *     This program is free software: you can redistribute it and/or modify
++ *     it under the terms of the GNU General Public License as published by
++ *     the Free Software Foundation, version 3 of the License.
++ *
++ *     This program is distributed in the hope that it will be useful,
++ *     but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *     GNU General Public License for more details.
++ *
++ *     You should have received a copy of the GNU General Public License
++ *     along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package analysis.numeric
++
++import analysis.numeric.simplequalifiedint.SimpleQualifiedInt
++import com.certora.collect.*
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Assertions.assertSame
++import org.junit.jupiter.api.Test
++import tac.Tag
++import vc.data.TACSymbol
++import java.math.BigInteger
++import kotlin.random.Random
++
++/** A map whose index and hash were carried through updates must answer exactly like one built from scratch. */
++class IndexedQualifierMapTest {
++    private val vars = (0 until 12).map { TACSymbol.Var("v$it", Tag.Bit256) }
++    private val refs: (SimpleIntQualifier) -> Iterable<TACSymbol.Var> = SimpleIntQualifier::referencedVariables
++    private val marker = IntValue.Constant(BigInteger.valueOf(-1))
++
++    private fun Random.value(): SimpleQualifiedInt {
++        val quals = (0 until nextInt(4)).map {
++            when (nextInt(3)) {
++                0 -> SimpleIntQualifier.MustEqual(vars.random(this))
++                1 -> SimpleIntQualifier.ModularUpperBound(vars.random(this), BigInteger.TWO.pow(64), nextBoolean())
++                else -> SimpleIntQualifier.MultipleOf(BigInteger.valueOf(nextLong(1, 9)))
++            }
++        }.toSet()
++        return SimpleQualifiedInt(IntValue.Interval(BigInteger.valueOf(nextLong(0, 5)), BigInteger.valueOf(nextLong(5, 50))), quals)
++    }
++
++    private fun killAll(m: IndexedQualifierMap<SimpleIntQualifier, SimpleQualifiedInt>, lhs: TACSymbol.Var) =
++        m.mapKilledValues(lhs, setOf()) { _, v -> v.copy(x = marker) }.values
++
++    private fun assertExact(m: IndexedQualifierMap<SimpleIntQualifier, SimpleQualifiedInt>) {
++        val fresh = IndexedQualifierMap(m.values, refs)
++        assertEquals(m.values.hashCode(), m.hashCode())
++        for (x in vars) {
++            assertEquals(killAll(fresh, x), killAll(m, x), "candidates of $x")
++        }
++    }
++
++    @Test
++    fun incrementalIndexAndHashMatchARebuild() {
++        val rnd = Random(20261020)
++        repeat(200) { round ->
++            // Odd rounds start from a non-empty map, whose index and hash are lazy until first use.
++            val start = if (round % 2 == 0) {
++                treapMapOf()
++            } else {
++                vars.filter { rnd.nextBoolean() }.associateWith { rnd.value() }.toTreapMap()
++            }
++            var m = IndexedQualifierMap<SimpleIntQualifier, SimpleQualifiedInt>(start, refs)
++            repeat(60) {
++                m = when (rnd.nextInt(6)) {
++                    0, 1 -> m.put(vars.random(rnd), rnd.value())
++                    2 -> m - vars.random(rnd)
++                    3 -> m.withValues(m.values.updateValues { _, v -> if (rnd.nextInt(3) == 0) { rnd.value() } else { v } }
++                        .retainAllKeys { rnd.nextInt(8) != 0 })
++                    4 -> m.mapKilledValues(vars.random(rnd), setOf()) { _, v -> v.copy(qual = v.qual.drop(1).toSet()) }
++                    else -> when (rnd.nextInt(4)) {
++                        0 -> m.parallelUpdateValues { v -> if (v.qual.size % 2 == 0) { v.copy(qual = v.qual.drop(1).toSet()) } else { v } }
++                        1 -> m.parallelUpdateValues(SimpleQualifiedInt::reduce)
++                        2 -> m.retainAllValues { v -> v.x.ub.toLong() % 3 != 0L }
++                        else -> {
++                            val other = vars.filter { rnd.nextInt(4) != 0 }
++                                .associateWith { m[it]?.takeIf { rnd.nextBoolean() } ?: rnd.value() }.toTreapMap()
++                            val widen = rnd.nextBoolean()
++                            m.parallelIntersect(other) { a, b -> a.join(b, widen) }
++                        }
++                    }
++                }
++                when (rnd.nextInt(4)) {
++                    0 -> assertEquals(m.values.hashCode(), m.hashCode())
++                    1 -> killAll(m, vars.random(rnd))
++                    else -> Unit
++                }
++            }
++            assertExact(m)
++        }
++    }
++
++    @Test
++    fun reduceAndSelfJoinKeepTheirResults() {
++        val rnd = Random(20261022)
++        repeat(500) {
++            val v = rnd.value().let {
++                if (rnd.nextBoolean()) {
++                    val bound = TACSymbol.Const(BigInteger.valueOf(rnd.nextLong(0, 60)))
++                    it.copy(qual = it.qual + SimpleIntQualifier.ModularUpperBound(bound, BigInteger.TWO.pow(64), rnd.nextBoolean()))
++                } else {
++                    it
++                }
++            }
++            val ub = v.qual.filterIsInstance<SimpleIntQualifier.ModularUpperBound>().mapNotNull { q ->
++                (q.other as? TACSymbol.Const)?.value?.let { if (q.strong) { it - BigInteger.ONE } else { it } }
++            }.minOrNull()
++            val reduced = v.reduce()
++            assertEquals(SimpleQualifiedInt(ub?.let { v.x.withUpperBound(it) } ?: v.x, v.qual), reduced)
++            assertSame(reduced, reduced.reduce())
++            for (widen in listOf(false, true)) {
++                assertEquals(v.join(v.copy(), widen), v.join(v, widen))
++            }
++        }
++    }
++}
+diff --git a/src/test/kotlin/wasm/host/soroban/ContextModuleTest.kt b/src/test/kotlin/wasm/host/soroban/ContextModuleTest.kt
+index 8fd1a7c7..01d14b62 100644
+--- a/src/test/kotlin/wasm/host/soroban/ContextModuleTest.kt
++++ b/src/test/kotlin/wasm/host/soroban/ContextModuleTest.kt
+@@ -21,6 +21,7 @@ import org.junit.jupiter.api.*
+ import org.junit.jupiter.api.Assertions.*
+ import wasm.*
+ import wasm.host.soroban.SorobanImport.Context
++import wasm.host.soroban.SorobanImport.IntType
+ import wasm.host.soroban.SorobanImport.Vec
+ import wasm.host.soroban.Val.Tag.*
+ import wasm.wat.*
+@@ -143,4 +144,46 @@ class ContextModuleTest : SorobanTestFixture() {
+             certoraAssert(Context.obj_cmp(U32Val(2), U32Val(3)) eq i64(-1))
+         })
+     }
++
++    @Test
++    fun `i256 objects have precise signed ordering`() {
++        assertTrue(verifyWasm {
++            val min = IntType.obj_from_i256_pieces(i64(Long.MIN_VALUE), u64(0u), u64(0u), u64(0u))
++            val max = IntType.obj_from_i256_pieces(
++                i64(Long.MAX_VALUE),
++                u64(ULong.MAX_VALUE),
++                u64(ULong.MAX_VALUE),
++                u64(ULong.MAX_VALUE)
++            )
++
++            certoraAssert(Context.obj_cmp(min, max) eq i64(-1))
++            certoraAssert(Context.obj_cmp(max, min) eq i64(1))
++        })
++    }
++
++    @Test
++    fun `i256 objects and small vals have precise signed ordering`() {
++        assertTrue(verifyWasm {
++            val belowSmallRange = IntType.obj_from_i256_pieces(
++                i64(-1),
++                u64(ULong.MAX_VALUE),
++                u64(ULong.MAX_VALUE),
++                u64(0xff7f_ffff_ffff_ffffuL)
++            )
++            val aboveSmallRange = IntType.obj_from_i256_pieces(i64(0), u64(0u), u64(0u), u64(1uL shl 55))
++
++            certoraAssert(Context.obj_cmp(belowSmallRange, I256Small(-1)) eq i64(-1))
++            certoraAssert(Context.obj_cmp(I256Small(-1), belowSmallRange) eq i64(1))
++            certoraAssert(Context.obj_cmp(I256Small(1), aboveSmallRange) eq i64(-1))
++            certoraAssert(Context.obj_cmp(aboveSmallRange, I256Small(1)) eq i64(1))
++        })
++    }
++
++    @Test
++    fun `equal i256 objects compare equal`() {
++        assertTrue(verifyWasm {
++            val min = IntType.obj_from_i256_pieces(i64(Long.MIN_VALUE), u64(0u), u64(0u), u64(0u))
++            certoraAssert(Context.obj_cmp(min, min) eq i64(0))
++        })
++    }
+ }
+diff --git a/src/test/kotlin/wasm/host/soroban/IntModuleTest.kt b/src/test/kotlin/wasm/host/soroban/IntModuleTest.kt
+index 0972dcd6..af141638 100644
+--- a/src/test/kotlin/wasm/host/soroban/IntModuleTest.kt
++++ b/src/test/kotlin/wasm/host/soroban/IntModuleTest.kt
+@@ -502,8 +502,8 @@ class IntModuleTest : SorobanTestFixture() {
+ 
+     @Property(tries = 32)
+     fun `i256_rem_euclid`(@AllInt256Signed a: BigInteger, @AllInt256Signed b: BigInteger) {
+-        if (b != BigInteger.ZERO) {
+-            val ab = a % b
++        if (b != BigInteger.ZERO && !(a == INT256_MIN_SIGNED && b == BigInteger.ONE.negate())) {
++            val ab = a.mod(b.abs())
+             assertTrue(verifyWasm {
+                 val v = IntType.i256_rem_euclid(a.toI256Object(), b.toI256Object())
+                 certoraAssert(v eq_i256 ab)
+@@ -516,6 +516,39 @@ class IntModuleTest : SorobanTestFixture() {
+         }
+     }
+ 
++    @Test
++    fun `i256_rem_euclid returns nonnegative remainder for every sign combination`() {
++        assertTrue(verifyWasm {
++            certoraAssert(
++                IntType.i256_rem_euclid(BigInteger.valueOf(7).toI256Object(), BigInteger.valueOf(4).toI256Object())
++                    .eq_i256(BigInteger.valueOf(3))
++            )
++            certoraAssert(
++                IntType.i256_rem_euclid(BigInteger.valueOf(-7).toI256Object(), BigInteger.valueOf(4).toI256Object())
++                    .eq_i256(BigInteger.ONE)
++            )
++            certoraAssert(
++                IntType.i256_rem_euclid(BigInteger.valueOf(-7).toI256Object(), BigInteger.valueOf(-4).toI256Object())
++                    .eq_i256(BigInteger.ONE)
++            )
++            certoraAssert(
++                IntType.i256_rem_euclid(BigInteger.valueOf(7).toI256Object(), BigInteger.valueOf(-4).toI256Object())
++                    .eq_i256(BigInteger.valueOf(3))
++            )
++            certoraAssert(
++                IntType.i256_rem_euclid(BigInteger.valueOf(-8).toI256Object(), BigInteger.valueOf(4).toI256Object())
++                    .eq_i256(BigInteger.ZERO)
++            )
++        })
++    }
++
++    @Test
++    fun `i256_rem_euclid traps on signed division overflow`() {
++        assertFalse(verifyWasm {
++            IntType.i256_rem_euclid(INT256_MIN_SIGNED.toI256Object(), BigInteger.ONE.negate().toI256Object())
++        })
++    }
++
+     @Property(tries = 32)
+     fun `u256_shl`(@AllInt256 a: BigInteger, @ForAll @JqwikIntRange(min = 0, max = 257) b: Int) {
+         if (b <= 256) {
+diff --git a/src/test/kotlin/wasm/host/soroban/MemoryModelTest.kt b/src/test/kotlin/wasm/host/soroban/MemoryModelTest.kt
+new file mode 100644
+index 00000000..40783ae2
+--- /dev/null
++++ b/src/test/kotlin/wasm/host/soroban/MemoryModelTest.kt
+@@ -0,0 +1,276 @@
++/*
++ *     The Certora Prover
++ *     Copyright (C) 2025  Certora Ltd.
++ *
++ *     This program is free software: you can redistribute it and/or modify
++ *     it under the terms of the GNU General Public License as published by
++ *     the Free Software Foundation, version 3 of the License.
++ *
++ *     This program is distributed in the hope that it will be useful,
++ *     but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *     GNU General Public License for more details.
++ *
++ *     You should have received a copy of the GNU General Public License
++ *     along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++package wasm.host.soroban
++
++import org.junit.jupiter.api.*
++import org.junit.jupiter.api.Assertions.*
++import org.junit.jupiter.params.ParameterizedTest
++import org.junit.jupiter.params.provider.ValueSource
++import wasm.*
++import wasm.host.soroban.SorobanImport.Vec
++import wasm.host.soroban.Val.Tag.*
++import wasm.wat.*
++
++/**
++    Linear memory is bytes: a value stored in pieces, or a piece stored into a value, reads back as the bytes the
++    program wrote. Each case runs at static addresses (scalarized) and at addresses offset by an arbitrary multiple of
++    8 (memory lowered to bytes).
++ */
++class MemoryModelTest : SorobanTestFixture() {
++    private fun memTest(symbolic: Boolean, body: WatFuncBuilder.(h: WatExpr<u64>, base: WatExpr<i32>) -> Unit) =
++        watFunc("entry", u64, i32) { h, sym ->
++            val base = if (symbolic) {
++                i32(1000) + ((sym.to(u32) rem u32(4U)).to(i32) * i32(8))
++            } else {
++                i32(1000)
++            }
++            body(h, base)
++        }
++
++    private fun WatExpr<i32>.at(off: Int) = this + i32(off)
++
++    /** Moves the 8 bytes at [from] to [to] as LLVM moves a `?` payload: 2 + 2 + 4 bytes. */
++    private fun WatFuncBuilder.movePieces(from: WatExpr<i32>, to: WatExpr<i32>) {
++        u32.store16(to, u32.load16(from))
++        u32.store16(to.at(2), u32.load16(from.at(2)))
++        u32.store(to.at(4), u32.load(from.at(4)))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a value moved in pieces reads back whole`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, h)
++            movePieces(base, base.at(1000))
++            certoraAssert(u64.load(base.at(1000)) eq h)
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a value moved in pieces does not read back as its low piece`(symbolic: Boolean) {
++        assertFalse(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, h)
++            movePieces(base, base.at(1000))
++            certoraAssert(u64.load(base.at(1000)) eq (h rem u64(0x1_0000UL)))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a memcpy of the tail plus a 16-bit head reads back whole`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, h)
++            u32.store16(base.at(1000), u32.load16(base))
++            memoryCopy(base.at(1002), base.at(2), i32(6))
++            certoraAssert(u64.load(base.at(1000)) eq h)
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a memcpy of the tail plus a 16-bit head is not the head alone`(symbolic: Boolean) {
++        assertFalse(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, h)
++            u32.store16(base.at(1000), u32.load16(base))
++            memoryCopy(base.at(1002), base.at(2), i32(6))
++            certoraAssert(u64.load(base.at(1000)) eq (h rem u64(0x1_0000UL)))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a byte store lands inside a wider value`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, h)
++            u64.store(base.at(100), h)
++            u32.store8(base.at(1), u32(0U))
++            certoraAssert(u32.load8(base.at(1)) eq u32(0U))
++            certoraAssert(u32.load8(base) eq u32.load8(base.at(100)))
++            certoraAssert(u32.load16(base.at(2)) eq u32.load16(base.at(102)))
++            certoraAssert(u32.load(base.at(4)) eq u32.load(base.at(104)))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a byte store inside a wider value is not lost`(symbolic: Boolean) {
++        assertFalse(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, h)
++            u32.store8(base.at(1), u32(0U))
++            certoraAssert(u64.load(base) eq h)
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a narrow load reads its part of a wider store`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, h)
++            certoraAssert(u64.load32(base.at(4)) eq (h div u64(0x1_0000_0000UL)))
++            certoraAssert(u32.load16(base.at(2)).to(u64) eq ((h div u64(0x1_0000UL)) rem u64(0x1_0000UL)))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a narrow store writes only its width`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { _, base ->
++            u32.store16(base, u32(0U))
++            u32.store8(base, u32(0x1ffU))
++            certoraAssert(u32.load16(base) eq u32(0xffU))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a signed narrow load sign-extends`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { _, base ->
++            u32.store8(base, u32(0x80U))
++            certoraAssert(i32.load8(base) eq i32(-128))
++            certoraAssert(i64.load8(base) eq i64(-128L))
++            certoraAssert(u32.load8(base) eq u32(0x80U))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a fill writes the low byte of its value into every byte`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { _, base ->
++            memoryFill(base, i32(0x1ab), i32(8))
++            certoraAssert(u64.load(base) eq u64(0xabab_abab_abab_ababUL))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `overlapping writes keep the latest bytes`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, u64(0UL))
++            u64.store(base.at(4), h)
++            certoraAssert(u64.load(base) eq ((h rem u64(0x1_0000_0000UL)) * u64(0x1_0000_0000UL)))
++            certoraAssert(u32.load(base.at(8)) eq (h div u64(0x1_0000_0000UL)).to(u32))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a slot reused at another width reads back each frame's values`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, h)
++            certoraAssert(u64.load(base) eq h)
++            u32.store(base, u32(7U))
++            u32.store(base.at(4), (h div u64(0x1_0000_0000UL)).to(u32))
++            certoraAssert(u32.load(base) eq u32(7U))
++            certoraAssert(u64.load32(base.at(4)) eq (h div u64(0x1_0000_0000UL)))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `bytes written at either width on either branch read back after the join`(symbolic: Boolean) {
++        assertTrue(verifyWasm(memTest(symbolic) { h, base ->
++            ite(
++                (h rem u64(2UL)) eq u64(0UL),
++                then = { u64.store(base, h) },
++                orElse = {
++                    u32.store(base, h.to(u32))
++                    u32.store(base.at(4), (h div u64(0x1_0000_0000UL)).to(u32))
++                }
++            )
++            certoraAssert(u64.load(base) eq h)
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a branch that writes only the low half does not read back whole`(symbolic: Boolean) {
++        assertFalse(verifyWasm(memTest(symbolic) { h, base ->
++            u64.store(base, u64(0UL))
++            ite((h rem u64(2UL)) eq u64(0UL), then = { u64.store(base, h) }, orElse = { u32.store(base, h.to(u32)) })
++            certoraAssert(u64.load(base) eq h)
++        }, "entry"))
++    }
++
++    /** Scalarized only: lowered to bytes, a never-written byte may hold more than 8 bits (a known over-approximation). */
++    @Test
++    fun `initial bytes read at two widths agree`() {
++        assertTrue(verifyWasm(memTest(false) { _, base ->
++            certoraAssert((u64.load(base) rem u64(0x1_0000_0000UL)) eq u64.load32(base))
++        }, "entry"))
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = [false, true])
++    fun `a narrow read of initial bytes does not fix the bytes above it`(symbolic: Boolean) {
++        assertFalse(verifyWasm(memTest(symbolic) { _, base ->
++            certoraAssert(u64.load(base) eq u64.load32(base))
++        }, "entry"))
++    }
++
++    private fun WatFuncBuilder.selectedSlot(h: WatExpr<u64>, sym: WatExpr<i32>): WatExpr<i32> {
++        u64.store(i32(1000), u64(0UL))
++        u64.store(i32(2000), u64(0UL))
++        u64.store(i32(3000), h)
++        val p = WatExpr(i32, "select", i32(1000), i32(2000), sym)
++        u64.store(p, h)
++        u32.store8(p + i32(1), u32(0U))
++        return p
++    }
++
++    @Test
++    fun `a store through a selected slot changes only that slot`() {
++        assertTrue(verifyWasm(watFunc("entry", u64, i32) { h, sym ->
++            val p = selectedSlot(h, sym)
++            certoraAssert((u64.load(i32(1000)) + u64.load(i32(2000))) eq u64.load(p))
++            certoraAssert(u32.load8(p + i32(1)) eq u32(0U))
++            certoraAssert(u32.load8(p) eq u32.load8(i32(3000)))
++            certoraAssert(u32.load(p + i32(4)) eq u32.load(i32(3004)))
++        }, "entry"))
++    }
++
++    @Test
++    fun `a store through a selected slot does not reach both slots`() {
++        assertFalse(verifyWasm(watFunc("entry", u64, i32) { h, sym ->
++            selectedSlot(h, sym)
++            certoraAssert(u64.load(i32(1000)) eq u64.load(i32(2000)))
++        }, "entry"))
++    }
++
++    @Test
++    fun `a Val stored as two halves reaches the host whole`() {
++        assertTrue(verifyWasm {
++            val v = I32Val(7)
++            i32.store(i32(1000), v.to(i32))
++            i32.store(i32(1004), (v shr i64(32L)).to(i32))
++            val vec = Vec.new_from_linear_memory(U32Val(1000), U32Val(1))
++            certoraAssert(Vec.get(vec, U32Val(0)) eq I32Val(7))
++        })
++    }
++
++    @Test
++    fun `a Val the host writes can be overwritten in part`() {
++        assertTrue(verifyWasm {
++            i64.store(i32(2000), I32Val(5))
++            val vec = Vec.new_from_linear_memory(U32Val(2000), U32Val(1))
++            certoraAssert(Vec.unpack_to_linear_memory(vec, U32Val(64), U32Val(1)) eq VoidVal)
++            i32.store(i32(68), i32(9))
++            certoraAssert(i64.load(i32(64)) eq ((I32Val(5) and i64(0xffff_ffffL)) or (i64(9L) shl i64(32L))))
++        })
++    }
++}

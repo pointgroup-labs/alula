@@ -11,7 +11,7 @@ pub struct Feed {
     pub decimals: u32,
 }
 
-#[contracttype]
+#[cfg_attr(not(feature = "certora"), contracttype)]
 pub enum DataKey {
     Admin,
     PendingAdmin,
@@ -24,6 +24,35 @@ pub enum DataKey {
     Feed(Address),
     /// Reverse: price feed contract address → token address (duplicate-feed guard)
     FeedToken(Address),
+}
+
+// The derived encoder spells each symbol out of `.rodata`, which the prover reads as arbitrary, so
+// one key can encode two ways; the prover's build keys by tag and payload, equally injective.
+#[cfg(feature = "certora")]
+impl soroban_sdk::TryFromVal<Env, DataKey> for soroban_sdk::Val {
+    type Error = soroban_sdk::ConversionError;
+
+    fn try_from_val(e: &Env, key: &DataKey) -> Result<Self, Self::Error> {
+        use soroban_sdk::{IntoVal, Val};
+        // By value: `0u32.into_val(e)` borrows a promoted constant, and two such tags read back as one.
+        let tag = |n: u32| -> Val { Val::from_u32(n).into() };
+        Ok(match key {
+            DataKey::Admin => tag(0),
+            DataKey::PendingAdmin => tag(1),
+            DataKey::BaseAsset => tag(2),
+            DataKey::Decimals => tag(3),
+            DataKey::Resolution => tag(4),
+            DataKey::Assets => tag(5),
+            DataKey::Feed(token) => (6u32, token.clone()).into_val(e),
+            DataKey::FeedToken(feed) => (7u32, feed.clone()).into_val(e),
+        })
+    }
+}
+
+// A destructor keeps each key off `.rodata`, where two promoted keys would read back as one.
+#[cfg(feature = "certora")]
+impl Drop for DataKey {
+    fn drop(&mut self) {}
 }
 
 pub fn set_base_asset(e: &Env, base_asset: &Asset) {

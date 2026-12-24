@@ -1,12 +1,11 @@
 // use aggregated_oracle::PriceFeedClient;
 use sep_40_oracle::{Asset, PriceFeedClient};
-use soroban_fixed_point_math::SorobanFixedPoint;
-use soroban_sdk::{Address, Env, I256, Map};
+use soroban_sdk::{Address, Env, Map};
 
 use crate::{
     constants::*,
     error::MCError,
-    math_utils::MathUtils,
+    math_utils::{self, MathUtils},
     storage::{self},
 };
 
@@ -25,6 +24,10 @@ pub type Prices = Map<Address, i128>;
 // # Returns
 // * `Ok(i128)` - The latest price of the asset if available and valid.
 // * `Err(MCError)` - An error if the price is not available, stale
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_prices::price)
+)]
 pub fn get_asset_price(
     e: &Env,
     prices: &mut Prices,
@@ -39,8 +42,11 @@ pub fn get_asset_price(
 
     let asset = Asset::Stellar(token_address.clone());
 
-    let price_data =
-        oracle_contract.lastprice(&asset).ok_or(MCError::OracleDoesNotKnowAssetPrice)?;
+    #[cfg(not(feature = "certora"))]
+    let answer = oracle_contract.lastprice(&asset);
+    #[cfg(feature = "certora")]
+    let answer = crate::certora_spec::external::lastprice(&oracle_contract, &asset);
+    let price_data = answer.ok_or(MCError::OracleDoesNotKnowAssetPrice)?;
     if price_data.price <= 0 {
         return Err(MCError::NonPositiveOraclePrice);
     }
@@ -72,6 +78,10 @@ pub fn get_asset_price(
 /// # Returns
 /// * `Ok(i128)` - The calculated value of the asset amount, scaled by the oracle's decimals
 /// * `Err(MCError)` - An error if the price is unavailable, stale, or if a math overflow occurs
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_risk::asset_value_floor)
+)]
 pub fn get_asset_value_floor(
     e: &Env,
     prices: &mut Prices,
@@ -79,15 +89,15 @@ pub fn get_asset_value_floor(
     token_address: &Address,
     token_decimals: u32,
 ) -> Result<i128, MCError> {
-    let price = I256::from_i128(e, get_asset_price(e, prices, token_address)?);
-    let amount = I256::from_i128(e, amount);
+    let price = math_utils::i256(e, get_asset_price(e, prices, token_address)?);
+    let amount = math_utils::i256(e, amount);
 
     let numerator = price.mul(&amount);
-    let denominator = I256::from_i128(e, 10_i128.pow(token_decimals));
+    let denominator = math_utils::i256(e, math_utils::pow10(token_decimals));
 
     let value = numerator.div(&denominator);
 
-    value.to_i128().map_over_or_underflow()
+    math_utils::narrow(e, &value).map_over_or_underflow()
 }
 
 /// Returns the value of a given asset amount, scaled by the oracle's price decimals, ceiled
@@ -103,6 +113,10 @@ pub fn get_asset_value_floor(
 /// # Returns
 /// * `Ok(i128)` - The calculated value of the asset amount, scaled by the oracle's decimals
 /// * `Err(MCError)` - An error if the price is unavailable, stale, or if a math overflow occurs
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_ceilings::asset_value_ceil)
+)]
 pub fn get_asset_value_ceil(
     e: &Env,
     prices: &mut Prices,
@@ -110,15 +124,16 @@ pub fn get_asset_value_ceil(
     token_address: &Address,
     token_decimals: u32,
 ) -> Result<i128, MCError> {
-    let price = I256::from_i128(e, get_asset_price(e, prices, token_address)?);
-    let amount = I256::from_i128(e, amount);
+    let price = math_utils::i256(e, get_asset_price(e, prices, token_address)?);
+    let amount = math_utils::i256(e, amount);
 
     let numerator = price.mul(&amount);
-    let denominator = I256::from_i128(e, 10_i128.pow(token_decimals));
+    let denominator = math_utils::i256(e, math_utils::pow10(token_decimals));
 
-    let value = numerator.fixed_div_ceil(e, &denominator, &I256::from_i128(e, 1));
+    let value =
+        math_utils::i256_fixed_div_ceil(e, &numerator, &denominator, &math_utils::i256(e, 1));
 
-    value.to_i128().map_over_or_underflow()
+    math_utils::narrow(e, &value).map_over_or_underflow()
 }
 
 // -- Value => Amount conversions --
@@ -136,6 +151,10 @@ pub fn get_asset_value_ceil(
 /// # Returns
 /// * `Ok(i128)` - The calculated amount of the asset, scaled by 10^(token_decimals)
 /// * `Err(MCError)` - An error if the price is unavailable, stale, or if a math overflow occurs
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_risk::asset_amount_floor)
+)]
 pub fn get_asset_amount_floor(
     e: &Env,
     prices: &mut Prices,
@@ -143,18 +162,22 @@ pub fn get_asset_amount_floor(
     token_address: &Address,
     token_decimals: u32,
 ) -> Result<i128, MCError> {
-    let price = I256::from_i128(e, get_asset_price(e, prices, token_address)?);
-    let value_i256 = I256::from_i128(e, value);
+    let price = math_utils::i256(e, get_asset_price(e, prices, token_address)?);
+    let value_i256 = math_utils::i256(e, value);
 
-    let token_scale = I256::from_i128(e, 10_i128.pow(token_decimals));
+    let token_scale = math_utils::i256(e, math_utils::pow10(token_decimals));
     let numerator = value_i256.mul(&token_scale);
 
     let amount = numerator.div(&price);
 
-    amount.to_i128().map_over_or_underflow()
+    math_utils::narrow(e, &amount).map_over_or_underflow()
 }
 
 /// Returns the amount of a given asset for a specific value, ceiled
+#[cfg_attr(
+    feature = "certora-modular",
+    crate::summarized(crate::certora_spec::modular_ceilings::asset_amount_ceil)
+)]
 pub fn get_asset_amount_ceil(
     e: &Env,
     prices: &mut Prices,
@@ -162,15 +185,15 @@ pub fn get_asset_amount_ceil(
     token_address: &Address,
     token_decimals: u32,
 ) -> Result<i128, MCError> {
-    let price = I256::from_i128(e, get_asset_price(e, prices, token_address)?);
-    let value_i256 = I256::from_i128(e, value);
+    let price = math_utils::i256(e, get_asset_price(e, prices, token_address)?);
+    let value_i256 = math_utils::i256(e, value);
 
-    let token_scale = I256::from_i128(e, 10_i128.pow(token_decimals));
+    let token_scale = math_utils::i256(e, math_utils::pow10(token_decimals));
     let numerator = value_i256.mul(&token_scale);
 
-    let amount = numerator.fixed_div_ceil(e, &price, &I256::from_i128(e, 1));
+    let amount = math_utils::i256_fixed_div_ceil(e, &numerator, &price, &math_utils::i256(e, 1));
 
-    amount.to_i128().map_over_or_underflow()
+    math_utils::narrow(e, &amount).map_over_or_underflow()
 }
 
 /// Retrieves the decimal precision used by the oracle for price values
@@ -185,8 +208,26 @@ pub fn get_asset_amount_ceil(
 /// * Panics if the oracle contract call fails, as the protocol cannot safely
 ///   perform valuations without knowing the price scale
 pub fn get_oracle_price_decimals(e: &Env) -> u32 {
-    let oracle_address = storage::get_oracle(e);
-    let oracle_contract = PriceFeedClient::new(e, &oracle_address);
+    #[cfg(feature = "certora-oracle-model")]
+    {
+        let key = soroban_sdk::symbol_short!("CRTdec");
+        let decimals: u32 =
+            e.storage().instance().get(&key).unwrap_or_else(cvlr::nondet::nondet::<u32>);
+        cvlr::asserts::cvlr_assume!(decimals <= 38);
+        e.storage().instance().set(&key, &decimals);
+        decimals
+    }
 
-    oracle_contract.decimals()
+    #[cfg(not(feature = "certora-oracle-model"))]
+    {
+        #[cfg(feature = "certora-modular")]
+        if crate::certora_spec::modular_cover::decimals_modeled() {
+            return crate::certora_spec::modular_cover::modeled_decimals(e);
+        }
+
+        let oracle_address = storage::get_oracle(e);
+        let oracle_contract = PriceFeedClient::new(e, &oracle_address);
+
+        oracle_contract.decimals()
+    }
 }

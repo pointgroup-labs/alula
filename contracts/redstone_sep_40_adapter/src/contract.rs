@@ -159,7 +159,10 @@ impl PriceFeedTrait for RedStoneSep40AdapterContract {
         let feed = storage::get_feed(&e, &token_address)?;
         let client = RedStonePriceFeedClient::new(&e, &feed.address);
 
+        #[cfg(not(feature = "certora"))]
         let entry = client.try_read_price_data().ok()?.ok()?;
+        #[cfg(feature = "certora")]
+        let entry = crate::certora_spec::external::try_read_price_data(&client).ok()?.ok()?;
 
         let timestamp = entry.package_timestamp / REDSTONE_TS_PER_SEC;
         let now = e.ledger().timestamp();
@@ -181,7 +184,12 @@ impl PriceFeedTrait for RedStoneSep40AdapterContract {
 
 /// `price_feed` with the decimals it reports, which must be at most `MAX_FEED_DECIMALS`.
 fn read_feed(e: &Env, price_feed: Address) -> Feed {
-    match RedStonePriceFeedClient::new(e, &price_feed).try_decimals() {
+    let client = RedStonePriceFeedClient::new(e, &price_feed);
+    #[cfg(not(feature = "certora"))]
+    let answer = client.try_decimals();
+    #[cfg(feature = "certora")]
+    let answer = crate::certora_spec::external::try_decimals(&client);
+    match answer {
         Ok(Ok(decimals)) if decimals <= MAX_FEED_DECIMALS => {
             Feed { address: price_feed, decimals: decimals as u32 }
         }
