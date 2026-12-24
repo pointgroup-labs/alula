@@ -257,9 +257,10 @@ The prover builds differ from the shipped code in the following ways, each state
 - **Ledger clock.** Rules over a queued change at a bounded delay assume a ledger time at most
   `u64::MAX - MAX_UPDATE_IN_QUEUE_SECONDS`;
   `a_pool_set_queued_in_this_ledger_is_refused_early_or_as_an_overflow_over_modular` covers the unbounded case.
-- **Compilation.** Prover builds are compiled by cargo with the `name` section kept and with LLVM's store merging,
-  switch lookup tables and common-code sinking off, and decode structs with `map_unpack_to_slice` through
-  `certora/vendor/soroban-sdk-macros`. The verdicts are about those artifacts, not the deploy bytes.
+- **Compilation.** Prover builds are compiled by cargo with the `name` section kept, with LLVM's store merging,
+  switch lookup tables and common-code sinking off, with cargo's home mapped to `/cargo` and `rust-src` to
+  `/rustc/<commit>`, and decode structs with `map_unpack_to_slice` through `certora/vendor/soroban-sdk-macros`.
+  The verdicts are about those artifacts, not the deploy bytes.
 - **Facts read from the code.** A few summary facts are read from the code rather than proved, and each summary's doc
   says which (`steps.rs`, `modular_admin.rs`, `modular_ceilings.rs`, `modular_cover.rs`, `modular_fee_record.rs`,
   `memo_fact_rules.rs`).
