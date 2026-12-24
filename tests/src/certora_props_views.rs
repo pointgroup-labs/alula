@@ -766,11 +766,8 @@ fn a_pool_entry_and_the_pool_list_are_written_only_by_their_accessors() {
             return Some(if file == "pool.rs" && function == "set" { "write" } else { "" });
         }
         if line.contains("register_pool(") && !line.contains("fn register_pool") {
-            return Some(if file == "pool.rs" && function == "register" {
-                "register"
-            } else {
-                ""
-            });
+            let registers = file == "pool.rs" && function == "register";
+            return Some(if registers { "register" } else { "" });
         }
         if line.contains(".register(e") {
             return Some(if file == "processors.rs" && function == "process_initialize_pool" {
