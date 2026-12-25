@@ -18,7 +18,7 @@ market = { path = "contracts/market" }
 moderc3156 = { path = "libs/moderc3156" }
 proxy-swap-interface = { path = "libs/proxy-swap-interface" }
 sep-40-oracle = { path = "libs/sep-40-oracle" }
-soroban-env-common = "^29.0.0"
+soroban-env-common = "^30.0.1"
 soroban-fixed-point-math = "^1.5.0"
 soroban-sdk = "^29.0.0"
 
