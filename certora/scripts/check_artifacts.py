@@ -26,12 +26,15 @@
     other rule under `advanced`, as the documentation states.
 13. No witness reaches a `cvlr_assert!` in its conf's artifact: the prover refuses a rule holding both, even
     where the assert is unreachable.
+14. No prover artifact holds the path of cargo's home or of an installed `rust-src`, which the build maps to
+    `/cargo` and `/rustc/<commit>`, so a host of the same triple, toolchain and lock builds the same bytes.
 
 Run from the repository root, with `stellar`, `wasm-tools` and `rustfilt` on the PATH.
 """
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import string
@@ -138,13 +141,28 @@ def summary_gated_rules() -> set[str]:
 TARGET = "wasm32v1-none"
 
 
+def rustc(*args: str) -> str:
+    return subprocess.run(["rustc", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+
+
+# Panic locations carry source paths; these maps leave no trace of where cargo and rust-src live on the host.
+HOST_PATHS = {
+    os.path.abspath(os.environ.get("CARGO_HOME") or Path.home() / ".cargo"): "/cargo",
+    os.path.join(rustc("--print", "sysroot").strip(), "lib", "rustlib", "src", "rust"):
+        "/rustc/" + re.search(r"^commit-hash: (\w+)$", rustc("-vV"), re.M).group(1),
+}
+
+
+def holds_a_host_path(data: bytes) -> bool:
+    return any(f"{host}/".encode() in data for host, mapped in HOST_PATHS.items() if host != mapped)
+
+
 def build(name: str, features: list[str], strip: bool, package: str = "market") -> Path:
     """The deploy artifact comes from `stellar contract build`, because that is what ships. The prover
     artifacts come from cargo: `stellar contract build` emits no `name` section, so the prover would see
     every function as `FunctionIndex_<n>`, apply no compiler-rt summary, and fail to decode the module."""
     out_dir = OUT / name
     out_dir.mkdir(parents=True, exist_ok=True)
-    import os
 
     if strip:
         cmd = ["stellar", "contract", "build", "--package", package, "--out-dir", str(out_dir)]
@@ -168,7 +186,12 @@ def build(name: str, features: list[str], strip: bool, package: str = "market") 
         env = {
             **os.environ,
             "CARGO_PROFILE_RELEASE_STRIP": "none",
-            "RUSTFLAGS": "-C llvm-args=-combiner-store-merging=0 -C llvm-args=-switch-to-lookup=false -C llvm-args=-simplifycfg-sink-common=false",
+            # One argument per flag even with a space in a path, and no inherited flags take over.
+            "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(
+                ["-C", "llvm-args=-combiner-store-merging=0", "-C", "llvm-args=-switch-to-lookup=false",
+                 "-C", "llvm-args=-simplifycfg-sink-common=false"]
+                + [f"--remap-path-prefix={host}={mapped}" for host, mapped in HOST_PATHS.items()]
+            ),
             "CARGO_TARGET_DIR": str(build_dir),
             "CERTORA_EXACT_UNPACK": "1",
             # The modular and summarized builds take these structs' conversions from the summaries in
@@ -342,6 +365,8 @@ def main() -> None:
     for flavor in (prover, modeled, summarized, entry, steps, shares, modular):
         for name in rodata_table_reads(flavor):
             problems.append(f"{flavor.parent.name} reads a .rodata table at a symbolic index in {name}")
+        if holds_a_host_path(flavor.read_bytes()):
+            problems.append(f"{flavor.parent.name} holds a host path of cargo's home or rust-src")
 
     # A hook name the derive does not match leaves the conversion unhooked, silently: each checked hook's
     # decoder must be present.
@@ -429,6 +454,8 @@ def main() -> None:
             problems.append(f"the {package} prover artifact has no `name` section")
         for name in rodata_table_reads(proved):
             problems.append(f"{package} prover reads a .rodata table at a symbolic index in {name}")
+        if holds_a_host_path(proved.read_bytes()):
+            problems.append(f"{package} prover holds a host path of cargo's home or rust-src")
         print(f"deploy    {hashlib.sha256(shipped).hexdigest()}  {len(shipped)} bytes  ({package})")
         print(f"prover    {hashlib.sha256(carried).hexdigest()}  {len(carried)} bytes  ({package})")
 
