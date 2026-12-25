@@ -442,7 +442,7 @@ dependencies = [
 [[package]]
 name = "cvlr"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "cvlr-asserts",
  "cvlr-decimal",
@@ -460,12 +460,12 @@ dependencies = [
 [[package]]
 name = "cvlr-asserts"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 
 [[package]]
 name = "cvlr-decimal"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "cvlr-asserts",
  "cvlr-log",
@@ -476,7 +476,7 @@ dependencies = [
 [[package]]
 name = "cvlr-derive"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -486,7 +486,7 @@ dependencies = [
 [[package]]
 name = "cvlr-early-panic"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -496,7 +496,7 @@ dependencies = [
 [[package]]
 name = "cvlr-fixed"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "cvlr-asserts",
  "cvlr-log",
@@ -507,7 +507,7 @@ dependencies = [
 [[package]]
 name = "cvlr-hook"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "quote",
  "syn 2.0.118",
@@ -516,7 +516,7 @@ dependencies = [
 [[package]]
 name = "cvlr-log"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "cvlr-mathint",
 ]
@@ -524,7 +524,7 @@ dependencies = [
 [[package]]
 name = "cvlr-macros"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -535,7 +535,7 @@ dependencies = [
 [[package]]
 name = "cvlr-mathint"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "cvlr-asserts",
  "cvlr-nondet",
@@ -544,7 +544,7 @@ dependencies = [
 [[package]]
 name = "cvlr-nondet"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "cvlr-asserts",
 ]
@@ -552,7 +552,7 @@ dependencies = [
 [[package]]
 name = "cvlr-spec"
 version = "0.6.1"
-source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#33c144bb4e6a8bd27d78bdefe0413f10f8744f2f"
+source = "git+https://github.com/Certora/cvlr.git?branch=0.6.1-soroban-changes#40a4c894accec8003c9473ff336da15ad7fe731e"
 dependencies = [
  "cvlr-asserts",
  "cvlr-log",
